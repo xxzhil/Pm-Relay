@@ -1,0 +1,15 @@
+{
+  "group_id": -1000000000000,
+  "api_config": "tg-api.json",
+  "bot_id": 123456789,
+  "bot_username": "your_bot_username",
+  "handoff_group_id": null,
+  "orig_relay_log": "",
+  "ignore_ids": [],
+  "update_notify": true,
+  "update_repo": "xxzhil/Pm-Relay",
+  "shared_blocklist_channel": "",
+  "quarantine_topic_title": "🗑 垃圾消息",
+  "ad_threshold": 3,
+  "id_siy_enabled": false
+}

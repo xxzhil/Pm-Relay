@@ -1,0 +1,109 @@
+# MERGE_NOTES — tg-pm-relay 合并说明
+
+合并日期:2026-12-01。把朋友版 **waylon1662/tg-pm-relay**（分层架构:relay3.py + relay_logic.py + spam_filter.py）与 xxzhil 版 **relay.py**（线上在跑的单文件版）合并成一个公开可发布的版本，目标仓库 **xxzhil/Pm-Relay**。
+
+## 一、架构（以朋友版为底）
+
+- `relay3.py` 是核心：双客户端（userbot + 机器人）+ 热重载（改逻辑文件 5 秒自动重载）+ `_keep_offline`（离线保推送）。只加了新功能的 ctx 字段，热重载机制没动。
+- 所有业务逻辑进 `relay_logic.py`；打分逻辑进 `spam_filter.py`。
+- 配置全部走 `relay.json` 的可选项，缺省即关闭/用默认值；输出目录里只有 `.example` 模板和 `.gitignore`，没有任何真实配置、token、session、api_id/api_hash。
+
+## 二、从朋友版保留的
+
+| 功能 | 说明 |
+|---|---|
+| 热重载 | `_load_logic_module` / `_logic_watcher` / `/reload`，失败保留旧逻辑 |
+| `/dm` | 任意话题 `/dm @用户名 [消息]`，建话题 + 以本号发首条（注意：首条走 userbot，不走机器人） |
+| 版本自查 | 启动 + 每 6 小时查 GitHub 最新提交；`update_notify=false` 只记日志；仓库用 `update_repo` 配，默认 `xxzhil/Pm-Relay` |
+| `_keep_offline` | 每 60 秒把账号置离线，保手机私聊推送 |
+| 话题标题改名同步 | `maybe_rename_topic`，用 `state3.json` 里的 `titles` 缓存防重复改名 |
+| `backfill_history` | 联系人新话题补最近 50 条私聊历史（双向，自己的消息标 `📤 我:`） |
+| 媒体中转 | 陌生人媒体经中转群/机器人私聊中转（`inbound_q`），话题回复媒体直接从话题取原图重发（`send_outbound`），失败回退机器人中转 |
+| 双向引用 | `resolve_anchor` / `resolve_quote_dm`，`fwd_map` / `sent_map` 映射 |
+| 联系人转发 | 联系人私聊同样进话题（新话题补历史），但不参与广告打分、不自动归档 |
+
+## 三、从 xxzhil 版移植的（按优先级）
+
+### 1. 广告三级打分 + 隔离复查（`spam_filter.py` + `relay_logic.py`）
+- `spam_filter.py` 重写：保留朋友版 SEVERE/MODERATE/LOW 词表作底，补上我方缺的词（色聊/包夜、六合/彩票/赌球、刷手、日賺/月赚、贷款/借钱/周转、号商、群发、包赚、空投/返利/返现/佣金/领红包、日结/周结/秒到账、开户/代理/加盟/招商、推广/广告/引流、优惠/福利/拉群/拼单/砍价/助力/免单、低价、飞机/纸飞机）。
+- 新增 `ad_score(message, is_new_stranger)`：三级打分（SEVERE 3 / MODERATE 2 / WEAK 1）+ 双关键词对 2 分 + 单关键词（菠菜/棋牌/捕鱼/百家乐/炸金花）2 分 + ETH 词边界 +2 + 邀约链接 +2 / 普通链接 +1 + 频道转发 +1 + 新陌生人索联 +1；原因最多 8 条。
+- `is_spam(text)` 接口不变（仍按朋友版的老逻辑：SEVERE 命中即 spam），供 `relay3.py` 的 ctx 兼容；新逻辑走 `ad_score`。
+- 命中阈值（默认 3 分，`relay.json` 用 `ad_threshold` 改）后进**隔离复查话题**（复用朋友版的垃圾话题机制，标题可配 `quarantine_topic_title`，默认「🗑 垃圾消息」），**不再像朋友版那样自动拉入 Telegram 官方黑名单**，等人工复查；隔离话题里 `/block <ID>` 拉黑、`/release <ID>` 放行、`/report <ID>` 举报。
+- 朋友版的 `/block /unblock /blocklist` 保留，补了 `/release`（仅隔离话题）和 `/report`（任意用户话题 / 隔离话题）。
+- 隔离记录记在 `state3.json` 的 `quarantined` 里（含名字、时间、次数、原因、证据样本），重启不丢。
+- 注意：朋友版 `spam_filter.py` 的 `normalize`（去空白/标点）被保留，我方更激进的 `_normalize`（会打断 `t.me` 这类链接）**没采用**，避免破坏链接检测。
+
+### 2. `/report` 共享黑名单
+- `post_shared_report` / `sync_shared_blocklist` / `shared_blocklist_loop` 全套移植。
+- 配置键 `shared_blocklist_channel`（@用户名或频道 ID），为空则只本地拉黑。
+- 举报格式固定：`🚫 广告举报 / 👤 名字 @用户名 / ID: <数字> / 原因 / 证据 / 举报时间`。
+- 同步只认带 `ID: <数字>` 行的消息（不限于固定格式，用户以前手记的 ID 也能同步进来），只加不删；启动时 + 每 6 小时同步一次（读最近 200 条）。
+- 共享来的 ID 在 `/blocklist` 里标「(共享)」。
+- `post_shared_report` 不依赖 `get_entity` 解析（重启后实体缓存是空的，查不到也照常发），名字优先用解析到的，其次用拉黑记录里存的，最后用 ID。
+
+### 3. 回复 siy 开话题
+- 任意群里回复别人消息只发 `siy`，给被回复人开/续话题；成功后触发消息原地改成话题链接，`LINK_DELETE_DELAY=5` 秒后自动删；确认（带话题直达链接）发进对方话题。
+- 被回复的是机器人/频道/自己、或不是真实回复（没有 `reply_to_msg_id`）时不触发。
+- 实现在 `on_user_outgoing`（号端发出的消息），因为机器人不在那些群里。
+
+### 4. `siy 名字`开话题
+- 中继群任意话题发 `siy 对方名字`，严格锚定行首 `siy + 空白`（前面不能有任何字符，`siy张三` 不触发）。
+- 解析顺序：纯数字 ID → @用户名/裸用户名 → 显示名（先搜本地会话最近 500 个，再走 Telegram 全局搜索）；多候选列出最多 10 个。
+
+### 5. `.id siy`（可选，默认关闭）
+- 群里回复消息发 `.id siy` 或 `.id <目标> siy`：触发消息立即删除（不留痕、不给对方 @ 提醒），对方信息卡（名字/用户名/ID/注册时间/入群时间/DC/共同群/状态/简介）发进和对方的话题里，群里只留一条话题链接 2 秒后删。
+- 配置键 `id_siy_enabled`，默认 `false`；开启需 MiBot 的 `.id` 插件配合（带 siy 时插件什么都不做，整条流程都在这里）。
+- 注册时间用 `_id_registration` 的 14 点插值表算，与 `.id` 插件同一组数字、同一公式（插件里 8994995123 算出来是 2026年9月，7218469598 是 2024年6月）。
+- **MiBot 插件源码不在本次合并的输入里，没有编造**；只移植了 `relay.py` 里的 `handle_id_siy` / `fetch_id_info` / `_id_registration`。
+- 简介和确认发进话题后都记进 `relayed`（`remember_relayed`），防止被当成用户的回复再转发给对方。
+
+### 6. 自动归档限流
+- `maybe_archive` 加 `ARCHIVE_MIN_INTERVAL=600` 同用户去重 + FloodWait 后退避（`_archive_blocked_until`），撞限流只记一次日志，窗口内不再调用。
+- 启动巡检 `sweep_archives`：把已有话题的陌生人私聊逐个确认归档状态（重启期间被顶回主列表的，靠这一遍补齐）。
+
+### 7. 健壮性
+- `reconcile_topics`：启动时按群里话题标题的 ` | <user_id>` 后缀重建映射，补齐新话题；只清理经逐个验活确认已失效的话题映射，避免误删朋友版旧话题（标题里没有 ID 后缀）；只有完整取完话题列表才做清理。
+- `is_replay`：跳过启动前 30 分钟的旧消息（重部署/重启后 session 追赶离线消息会重放），防旧私聊/旧回复被重复转发。应用在 `on_user_incoming`、`on_bot_incoming`、`on_user_outgoing` 三处。
+- `remember_relayed`：记下本服务发进话题的消息 ID，`on_user_outgoing` 里跳过这些消息，防回环。
+- 话题标题改成 `显示名 | <id>` 后缀（`ensure_topic` / `maybe_rename_topic`），供对账反推。
+- 机器人游标快进（朋友版没有 Bot API 轮询，改为 Telethon 机器人客户端 + `is_replay` 防重放，见「没合的东西」）。
+
+## 四、有意没合的东西和原因
+
+| 我方功能/做法 | 没合的原因 |
+|---|---|
+| Bot API 轮询（`bot_setup` / `bot_poll_loop` / `RLY1` 口令 / `bot_offset` 快进） | 朋友版用 Telethon 机器人客户端直接读群消息，不再走 Bot API 轮询；`RLY1` 口令中转、游标快进都不需要了，改由 `is_replay` 防重放 |
+| 账号侧直接转发（`ForwardMessagesRequest` 从私聊直发话题） | 朋友版走机器人发进话题（引用框、署名对得上）；账号侧只在投票/骰子/联系人/位置等机器人重发不了的类型时才原生转发 |
+| 联系人不中继（我方 `on_incoming` 里联系人直接 return） | 朋友版的设计是联系人也转发（新话题还补历史），`backfill_history` 只对联系人生效；合并保留朋友版行为，联系人只是免打分、免归档 |
+| 垃圾命中自动拉入 Telegram 官方黑名单 | 改成隔离复查（人工确认后再 `/block`），避免误杀后对方彻底失联；`/report` 仍会本地拉黑 |
+| 我方 `_normalize`（更激进的归一化） | 会打断 `t.me` 这类链接，破坏邀约链接检测；用朋友版的 `normalize` |
+| 我方 `ad_score` 里的「裸账号/帳號」关键词 | 太宽泛（正常聊天也会提账号），朋友版只用「账号交易」；没加 |
+| `.ids` 插件本身 / `aban` 插件的 `.sb` | MiBot 插件源码不在本次输入里；`.id siy` 只依赖插件的触发约定，不含插件源码 |
+
+## 五、合并时发现并修复的问题
+
+1. **`C.HANDOFF_GROUP` 名字未定义**：初版 `on_bot_incoming` 里写了 `C.HANDOFF_GROUP`，但核心 ctx 里只有 `HANDOFF_ID`（朋友版原代码用的是 `C.HANDOFF_ID`）。已改成 `C.HANDOFF_ID and event.chat_id == int(C.HANDOFF_ID)`。
+2. **`send_outbound` / `post_inbound` / `handle_dm_command` / `backfill_history` 初版被简化过头**：初版凭记忆重写时丢了朋友版的关键逻辑——媒体必须经中转群/机器人私聊中转（`inbound_q` / `outbound_q`），`/dm` 首条必须走 userbot（不是机器人），`backfill_history` 要处理自己发出的消息（`📤 我:`）并跳过已转发过的。已按朋友版原文逐项恢复，只在 `ensure_topic` 的标题/文案和 `send_outbound` 的归档补位上做了合并改动。
+3. **`execute_command` 初版丢了 Telegram 官方拉黑/解黑调用**：初版只改了本地 `blocked`，没调 `block_user` / `unblock_user`，且丢了任意话题 `/unblock <ID>` 的用法。已按朋友版原文恢复，并补上 `/report` 分支和 `/blocklist` 里的「(共享)」标记。
+4. **朋友版 README 与代码不一致**：README 写「联系人不转发」，但代码实际转发联系人私聊（还补历史）。合并版 README 已按代码事实改写：联系人也转发，只是不打分、不归档。
+5. **`maybe_rename_topic` 的标题缓存**：朋友版用 `state3.json` 的 `titles` 缓存防重复改名；合并版保留该机制，但标题改成带 ` | <id>` 后缀，与 `ensure_topic` 一致。
+6. **话题创建走机器人客户端**：朋友版 `_create_forum_topic` 用 `bot_client` 建话题（机器人需有管理话题权限），合并版沿用，不用号端建话题。
+
+## 六、新增配置键（`relay.json.example`）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `shared_blocklist_channel` | `""`（空） | 共享黑名单频道（@用户名或频道 ID）；空则只本地举报 |
+| `quarantine_topic_title` | `🗑 垃圾消息` | 隔离复查话题标题 |
+| `ad_threshold` | `3` | 广告判定阈值（分） |
+| `id_siy_enabled` | `false` | 是否启用 `.id siy`（需 MiBot `.id` 插件） |
+| `update_repo` | `xxzhil/Pm-Relay` | 版本自查的 GitHub 仓库 |
+
+## 七、已知限制 / 待验证
+
+- **没有实机跑过**：只做了 `py_compile` 和 importlib 桩加载测试，未连 Telegram 实测。首次部署建议先在测试群跑通：私聊转发、广告隔离、`/report`、回复 siy、`siy 名字`、`.id siy`（需先装 MiBot `.id` 插件并确认带 siy 时插件静默）。
+- **话题标题后缀**：新话题标题带 ` | <id>`；朋友版旧话题第一次收到消息时会被 `maybe_rename_topic` 改成带后缀的标题（改名同步的正常行为）。
+- **状态文件不兼容**：`state3.json` 新增 `quarantined` / `relayed` 两个键，旧版 `state3.json` 靠 `setdefault` 自动补齐；但 `state3.json` 里 `spam_topic` 的键名与我方单文件版一致（都是 `spam_topic`），`quarantine_topic` 这个键名在合并版里没有使用。
+- **`.id siy` 的注册时间是估算**：基于 ID 的 14 点插值，与 `.id` 插件同公式；新号段超出插值表时用首尾两点外推。
+- **共享黑名单频道需公开可读**：订阅方用自己的账号读频道最近 200 条；频道若是私有的，订阅方须先加入。
+- **版本自查默认仓库是 `xxzhil/Pm-Relay`**：仓库还没建好前，`check_update` 会失败并只记日志，不影响中继；建好后把代码推上去即可。
