@@ -99,6 +99,13 @@
 | `id_siy_enabled` | `false` | 是否启用 `.id siy`（需 MiBot `.id` 插件） |
 | `update_repo` | `xxzhil/Pm-Relay` | 版本自查的 GitHub 仓库 |
 
+## 八、2026-12-01 补充：/dm 与 siy 的配置开关
+
+- 新增 `dm_enabled`（默认 `true`）与 `siy_enabled`（默认 `true`），部署时可在 `relay.json` 里单独开关（`relay3.py` 启动时读入 ctx；`relay_logic.py` 在三个分发点设防）。
+- 关掉之后的行为：话题里再发 `/dm …` 或 `siy …`，只在话题里提示已关闭（10 秒后自动删），**不会把命令原文转发给对方**（未设防时原文会走普通回复流程发出去，这是本次特意堵住的口子）；群里回复 `siy` 则什么都不做。
+- `.id siy` 的 `id_siy_enabled` 开关与这两个独立，互不影响。
+- README 同步改详细：新增「主动私聊：/dm 和 siy 怎么选」对比表、「配置参考」全表、命令全表（含例子与关掉后的行为）。
+
 ## 七、已知限制 / 待验证
 
 - **没有实机跑过**：只做了 `py_compile` 和 importlib 桩加载测试，未连 Telegram 实测。首次部署建议先在测试群跑通：私聊转发、广告隔离、`/report`、回复 siy、`siy 名字`、`.id siy`（需先装 MiBot `.id` 插件并确认带 siy 时插件静默）。

@@ -1597,8 +1597,18 @@ async def on_bot_incoming(event):
     if not topic_id:
         topic_id = 1  # General 话题的消息没有 reply_to 头,按话题 1 处理(仅 /dm、/reload、siy 命令)
     text0 = (msg.text or "").strip()
-    # /dm 命令(在任意话题、群组里都能触发)
+    # /dm 命令(在任意话题、群组里都能触发);dm_enabled=false 时只提示、不执行、不转发。
     if text0.lower() == "/dm" or text0.lower().startswith("/dm "):
+        if not getattr(C, "dm_enabled", True):
+            try:
+                note = await C.bot_client.send_message(
+                    C.GROUP_ID, "⚠️ 主动私聊已关闭（relay.json 里把 dm_enabled 设为 true 开启）",
+                    reply_to=int(topic_id) if int(topic_id) != 1 else None,
+                )
+                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
+            except Exception:
+                pass
+            return
         asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
         await handle_dm_command(msg, text0, int(topic_id))
         return
@@ -1613,12 +1623,23 @@ async def on_bot_incoming(event):
         return
     # siy 指令:在群里任何话题发 "siy 对方名字",开新话题私聊对方(不转发给任何人)。
     # 严格锚定:只有整条消息以 siy + 空白开头才触发,前面带任何字符都不触发。
+    # siy_enabled=false 时只提示、不执行、不转发(否则原文会被当成普通回复发给对方)。
     m = SIY_CMD_RE.match(text0)
-    if m:
-        await handle_siy_command(topic_id, m.group(1))
-        return
-    if text0.lower() == "siy":
-        await handle_siy_command(topic_id, "")
+    if m or text0.lower() == "siy":
+        if not getattr(C, "siy_enabled", True):
+            try:
+                note = await C.bot_client.send_message(
+                    C.GROUP_ID, "⚠️ siy 开话题已关闭（relay.json 里把 siy_enabled 设为 true 开启）",
+                    reply_to=int(topic_id) if int(topic_id) != 1 else None,
+                )
+                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
+            except Exception:
+                pass
+            return
+        if m:
+            await handle_siy_command(topic_id, m.group(1))
+        else:
+            await handle_siy_command(topic_id, "")
         return
     # 隔离复查话题里的带 ID 命令:/block <id> /unblock <id> /release <id> /report <id>
     if topic_id == C.state.get("spam_topic"):
@@ -1675,7 +1696,8 @@ async def on_user_outgoing(event):
         return
     text = (event.message.text or "").strip()
     # 回复 siy:群里回复别人消息只发 siy,给被回复人开/续话题。
-    if text.lower() == "siy":
+    # siy_enabled=false 时不触发(消息原样留在群里,不做任何事)。
+    if getattr(C, "siy_enabled", True) and text.lower() == "siy":
         if await handle_reply_siy(event):
             return
         return

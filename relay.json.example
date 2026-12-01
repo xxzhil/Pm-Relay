@@ -11,5 +11,7 @@
   "shared_blocklist_channel": "",
   "quarantine_topic_title": "🗑 垃圾消息",
   "ad_threshold": 3,
+  "dm_enabled": true,
+  "siy_enabled": true,
   "id_siy_enabled": false
 }

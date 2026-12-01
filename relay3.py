@@ -113,11 +113,15 @@ IGNORE_IDS = DEFAULT_IGNORE | set(cfg.get("ignore_ids", []))
 # shared_blocklist_channel:共享黑名单频道(@用户名或频道 ID),空则只本地举报;
 # id_siy_enabled:是否启用 .id siy(依赖 MiBot 的 .id 插件,默认关闭);
 # quarantine_topic_title:隔离复查话题标题,默认 "🗑 垃圾消息";
-# ad_threshold:广告判定阈值,默认 3 分。
+# ad_threshold:广告判定阈值,默认 3 分;
+# dm_enabled:是否启用 /dm 主动私聊,默认开启;
+# siy_enabled:是否启用 siy 开话题(话题里 siy 名字 + 任意群回复 siy),默认开启。
 SHARED_CHANNEL = cfg.get("shared_blocklist_channel") or None
 ID_SIY_ENABLED = bool(cfg.get("id_siy_enabled", False))
 QUARANTINE_TITLE = cfg.get("quarantine_topic_title") or "🗑 垃圾消息"
 AD_THRESHOLD = int(cfg.get("ad_threshold", 3) or 3)
+DM_ENABLED = bool(cfg.get("dm_enabled", True))
+SIY_ENABLED = bool(cfg.get("siy_enabled", True))
 
 state = load_json(STATE_PATH, {"topics": {}, "blocked": {}, "spam_seen": []})
 topics = state.setdefault("topics", {})    # str(user_id) -> topic_id
@@ -180,6 +184,8 @@ ctx = types.SimpleNamespace(
     IGNORE_IDS=IGNORE_IDS,
     shared_channel=SHARED_CHANNEL,
     id_siy_enabled=ID_SIY_ENABLED,
+    dm_enabled=DM_ENABLED,
+    siy_enabled=SIY_ENABLED,
     quarantine_title=QUARANTINE_TITLE,
     ad_threshold=AD_THRESHOLD,
     start_ts=time.time(),
