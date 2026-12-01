@@ -17,8 +17,9 @@ import re
 import time
 from datetime import datetime, timezone
 
-from telethon import events
+from telethon import Button, events
 from telethon.errors import FloodWaitError
+from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.functions.contacts import BlockRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
@@ -32,6 +33,8 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
+    BotCommand,
+    BotCommandScopeDefault,
     InputFolderPeer,
     MessageActionTopicCreate,
     MessageMediaWebPage,
@@ -47,6 +50,33 @@ from spam_filter import AD_THRESHOLD as DEFAULT_AD_THRESHOLD
 from spam_filter import ad_score
 
 C = None  # 核心注入的上下文(register 时赋值)
+
+
+# 机器人命令菜单(2026-12-02 移植自上游 waylon1662/tg-pm-relay):
+# 聊天框打 / 弹出命令列表点选,兼容带 @机器人名 的命令写法。
+BOT_COMMANDS = [
+    ("dm", "主动私聊陌生人:/dm @用户名 [消息]"),
+    ("block", "拉黑当前话题的对方"),
+    ("unblock", "解除拉黑:/unblock [ID]"),
+    ("blocklist", "查看拉黑名单"),
+    ("report", "举报并拉黑当前话题的对方"),
+    ("release", "放行被隔离的人:/release <ID>(隔离话题里用)"),
+    ("reload", "热重载逻辑层"),
+    ("topics", "列出所有话题和直达链接"),
+]
+
+
+async def _set_bot_commands():
+    """给机器人设命令菜单:聊天框打 / 自动跳出命令列表供点选(带说明)。"""
+    try:
+        await C.bot_client(SetBotCommandsRequest(
+            scope=BotCommandScopeDefault(),
+            lang_code="",
+            commands=[BotCommand(command=c, description=d) for c, d in BOT_COMMANDS],
+        ))
+        C.log("机器人命令菜单已设置")
+    except Exception as e:
+        C.log(f"设置机器人命令菜单失败: {e!r}")
 
 
 def register(ctx):
@@ -67,6 +97,8 @@ def register(ctx):
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
+    # 隔离复查按钮(2026-12-02 移植自上游):点拉黑/拉黑+举报/放行直接处理,不用记命令。
+    ctx.bot_client.add_event_handler(on_bot_callback, events.CallbackQuery)
     # 编辑/删除同步(2026-12-01):群编辑/群删除只注册在 bot 侧,
     # 私聊编辑/删除只注册在 userbot 侧——两边都会收到同一条更新,注册两边会重复执行。
     ctx.bot_client.add_event_handler(on_bot_edited, events.MessageEdited(incoming=True))
@@ -83,6 +115,7 @@ def register(ctx):
     if old_task is not None:
         old_task.cancel()
     ctx._update_task = asyncio.create_task(_update_loop())
+    asyncio.create_task(_set_bot_commands())
     old_shared = getattr(ctx, "_shared_blocklist_task", None)
     if old_shared is not None:
         old_shared.cancel()
@@ -95,6 +128,7 @@ def register(ctx):
         (ctx.user_client, on_user_incoming),
         (ctx.user_client, on_user_outgoing),
         (ctx.bot_client, on_bot_incoming),
+        (ctx.bot_client, on_bot_callback),
         (ctx.bot_client, on_bot_edited),
         (ctx.user_client, on_user_edited),
         (ctx.bot_client, on_bot_deleted),
@@ -707,12 +741,18 @@ async def quarantine_message(sender, message, score, reasons):
     header = (
         f"🚫 疑似广告(评分 {score})\n"
         f"👤 {display_name(sender)} {uname} (ID {sender.id})\n"
-        f"原因:{'、'.join(reasons)}\n"
-        f"命令: /block {sender.id} 拉黑 /report {sender.id} 举报到共享黑名单 "
-        f"/release {sender.id} 放行(移回正常话题)"
+        f"原因:{'、'.join(reasons) if reasons else '纯表情拼字'}\n"
+        "点下面的按钮处理(命令也还能用:/block /report /release <ID>)"
     )
     try:
-        sent = await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
+        sent = await C.bot_client.send_message(
+            C.GROUP_ID, header, reply_to=topic_id,
+            buttons=[[
+                Button.inline("🚫 拉黑", f"q:block:{sender.id}".encode()),
+                Button.inline("🚫 拉黑+举报", f"q:report:{sender.id}".encode()),
+                Button.inline("✅ 放行", f"q:release:{sender.id}".encode()),
+            ]],
+        )
         remember_relayed(topic_id, sent.id)
         await _forward_spam(sender, message.id, topic_id)
         C.log(f"疑似广告进隔离复查 user={sender.id} score={score} reasons={reasons}")
@@ -1737,6 +1777,65 @@ async def on_user_incoming(event):
         C.log(f"转发失败 user={sender.id}: {e!r}")
 
 
+async def on_bot_callback(event):
+    """隔离复查按钮(2026-12-02 移植自上游):点拉黑/拉黑+举报/放行直接处理,不用记命令。"""
+    if event.sender_id != C.ME_ID:
+        try:
+            await event.answer("只有主人能点这个")
+        except Exception:
+            pass
+        return
+    try:
+        data = (event.data or b"").decode()
+    except Exception:
+        return
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "q" or not parts[2].isdigit():
+        return
+    action, uid = parts[1], int(parts[2])
+    cmd = {"block": "/block", "report": "/report", "release": "/release"}.get(action)
+    if not cmd:
+        return
+    label = {"block": "已拉黑", "report": "已拉黑+举报", "release": "已放行"}[action]
+    topic_id = C.state.get("spam_topic")
+    try:
+        await quarantine_command(topic_id, uid, cmd)
+    except Exception as e:
+        C.log(f"按钮处理失败 action={action} user={uid}: {e!r}")
+        try:
+            await event.answer(f"处理失败:{e}")
+        except Exception:
+            pass
+        return
+    # 把按钮所在的那条说明改成已处理并去掉按钮,免得重复点。
+    try:
+        msg = await event.get_message()
+        if msg is not None:
+            await C.bot_client.edit_message(
+                C.GROUP_ID, msg.id,
+                text=(msg.text or "") + f"\n✔ {label}",
+                buttons=None,
+            )
+    except Exception as e:
+        C.log(f"按钮说明改已处理失败: {e!r}")
+    try:
+        await event.answer(label)
+    except Exception:
+        pass
+
+
+async def handle_topics_command(topic_id):
+    """/topics(2026-12-02 移植自上游):列出所有话题(名字+直达链接),人多时找话题不用翻。"""
+    if not C.topics:
+        await _topic_note("还没有任何话题", topic_id)
+        return
+    lines = [f"📋 共 {len(C.topics)} 个话题:"]
+    for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1])):
+        name = C.titles.get(uid) or f"用户 {uid}"
+        lines.append(f"• {name} (ID {uid}) {_topic_link(tid)}")
+    await _topic_note("\n".join(lines), topic_id)
+
+
 async def on_bot_incoming(event):
     """机器人侧收到的消息:媒体中转/私聊/话题回复/命令。"""
     msg = event.message
@@ -1774,8 +1873,10 @@ async def on_bot_incoming(event):
     if not topic_id:
         topic_id = 1  # General 话题的消息没有 reply_to 头,按话题 1 处理(仅 /dm、/reload、siy 命令)
     text0 = (msg.text or "").strip()
+    # 命令首词(去 @机器人名 后缀,兼容 /dm@机器人名 这类写法)。
+    first_cmd = text0.split(None, 1)[0].split("@")[0].lower() if text0 else ""
     # /dm 命令(在任意话题、群组里都能触发);dm_enabled=false 时只提示、不执行、不转发。
-    if text0.lower() == "/dm" or text0.lower().startswith("/dm "):
+    if first_cmd == "/dm":
         if not getattr(C, "dm_enabled", True):
             try:
                 note = await C.bot_client.send_message(
@@ -1790,13 +1891,17 @@ async def on_bot_incoming(event):
         await handle_dm_command(msg, text0, int(topic_id))
         return
     # /reload 命令
-    if text0.lower() == "/reload":
+    if first_cmd == "/reload":
         ok, info = await C.request_reload()
         await C.bot_client.send_message(
             C.GROUP_ID,
             "✅ 逻辑已热重载" if ok else f"⚠️ 热重载失败,仍用旧逻辑:{info}",
             reply_to=int(topic_id) if int(topic_id) != 1 else None,
         )
+        return
+    # /topics 命令:列出所有话题(名字+直达链接)。
+    if first_cmd == "/topics":
+        await handle_topics_command(int(topic_id))
         return
     # siy 指令:在群里任何话题发 "siy 对方名字",开新话题私聊对方(不转发给任何人)。
     # 严格锚定:只有整条消息以 siy + 空白开头才触发,前面带任何字符都不触发。
