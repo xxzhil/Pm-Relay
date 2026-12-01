@@ -27,6 +27,7 @@ from telethon.tl.functions.messages import (
     EditForumTopicRequest,
     ForwardMessagesRequest,
     GetForumTopicsRequest,
+    ReadDiscussionRequest,
 )
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
@@ -65,6 +66,8 @@ def register(ctx):
     ctx.user_client.add_event_handler(on_user_edited, events.MessageEdited(incoming=True))
     ctx.bot_client.add_event_handler(on_bot_deleted, events.MessageDeleted)
     ctx.user_client.add_event_handler(on_user_deleted, events.MessageDeleted)
+    # 已读同步(2026-12-01):对方已读私聊 -> 话题消息标已读(双勾),只注册在 userbot 侧。
+    ctx.user_client.add_event_handler(on_user_read, events.MessageRead)
     old_task = getattr(ctx, "_update_task", None)
     if old_task is not None:
         old_task.cancel()
@@ -85,6 +88,7 @@ def register(ctx):
         (ctx.user_client, on_user_edited),
         (ctx.bot_client, on_bot_deleted),
         (ctx.user_client, on_user_deleted),
+        (ctx.user_client, on_user_read),
     ]
 
 
@@ -300,6 +304,32 @@ def _topic_user(topic_id):
         if int(tid) == int(topic_id):
             return int(uid)
     return None
+
+
+async def _mark_dm_read(user_id, dm_id):
+    """对方私聊消息已进话题,标为已读:对方那边那条消息的勾变双勾。
+    失败只记日志,不影响中继。"""
+    try:
+        await C.user_client.send_read_acknowledge(user_id, max_id=int(dm_id))
+    except Exception as e:
+        C.log(f"[同步诊断] 标已读失败 user={user_id} dm={dm_id}: {e!r}")
+
+
+async def _mark_topic_read(user_id, topic_id, max_topic_msg_id):
+    """对方已读私聊 -> 把话题里对应的消息标为已读:你的话题消息变双勾。
+    先按话题标已读(messages.readDiscussion,话题是 thread,msg_id=话题号);
+    服务器不接受时退回整群标已读(channels.readHistory)。"""
+    try:
+        await C.user_client(ReadDiscussionRequest(
+            peer=C.GROUP_ID, msg_id=int(topic_id), read_max_id=int(max_topic_msg_id)))
+        C.log(f"[同步诊断] 已读已同步 user={user_id} topic={topic_id} 到 {max_topic_msg_id} (readDiscussion)")
+    except Exception as e:
+        C.log(f"[同步诊断] readDiscussion 失败 user={user_id}: {e!r},退回整群标已读")
+        try:
+            await C.user_client.send_read_acknowledge(C.GROUP_ID, max_id=int(max_topic_msg_id))
+            C.log(f"[同步诊断] 已读已同步 user={user_id} topic={topic_id} 到 {max_topic_msg_id} (整群)")
+        except Exception as e2:
+            C.log(f"已读同步失败 user={user_id} topic={topic_id}: {e2!r}")
 
 
 def resolve_anchor(quote_dm):
@@ -707,6 +737,8 @@ async def post_inbound(sender, msg, topic_id):
         _cap(C.fwd_map)
         # 记映射:对方私聊原消息 <-> 话题里的副本,编辑/删除同步靠它
         _remember_sync_pair(sent.id, sender.id, msg.id, "in")
+        # 对方消息已进话题,标为已读:对方那边勾变双勾
+        await _mark_dm_read(sender.id, msg.id)
         C.save_json(C.STATE_PATH, C.state)
     C.dedup_log(f"转发私聊 user={sender.id} -> topic={topic_id} msg={msg.id}")
     C.log(f"已发话题 user={sender.id} topic={topic_id} msg={msg.id}")
@@ -1939,6 +1971,35 @@ async def on_bot_deleted(event):
         changed = True
     if changed:
         C.save_json(C.STATE_PATH, C.state)
+
+
+async def on_user_read(event):
+    """对方已读私聊 -> 把话题里对应的消息标为已读,你的话题消息变双勾。
+    只注册在 userbot 侧(私聊是 userbot 的会话)。只处理私聊(对方读了账号
+    发给他的私聊消息);群里的已读事件不处理。靠映射找已读到的最远一条
+    话题消息,按话题标已读(见 _mark_topic_read)。只有本次启动后发出的
+    消息才有映射,旧消息已读了也同步不了。"""
+    if getattr(event, "contents", False):
+        return  # 内容已读(语音播放等),不是消息已读
+    if not event.is_private:
+        return
+    user_id = event.chat_id
+    if not user_id or user_id == C.ME_ID:
+        return
+    max_dm = event.max_id
+    if not max_dm:
+        return
+    topic_id = C.topics.get(str(user_id))
+    if not topic_id:
+        return
+    max_topic = 0
+    for tmid, pair in list(C.sync_map.items()):
+        if pair[0] == "out" and pair[1] == user_id and pair[2] <= max_dm:
+            max_topic = max(max_topic, int(tmid))
+    if not max_topic:
+        C.log(f"[同步诊断] 对方已读跳过:user={user_id} max_dm={max_dm} 无已读映射")
+        return
+    await _mark_topic_read(user_id, topic_id, max_topic)
 
 
 async def on_user_deleted(event):

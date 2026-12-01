@@ -133,3 +133,14 @@
 - 本次改动：`_remember_sync_pair` 记映射时记一行 `[同步诊断] 记映射 ...`；`on_bot_edited` / `on_user_edited` / `on_bot_deleted` / `on_user_deleted` 入口记一行，**每个提前返回都记原因**（chat 不对 / 重放 / 取不到 topic / 无映射 / 用户对不上等），前缀统一 `[同步诊断]`，方便 grep。稳定后可精简或删掉。
 - 顺手修了一个小地方：`on_bot_edited` 取 topic 时也加上了与 `on_bot_incoming` 同款的兜底（`reply_to_top_id` 缺失时按论坛话题取 `reply_to_msg_id`），之前只有 `reply_to_top_id` 一条路。
 - 测试：`test-edit-delete-sync-merged.py` 全过（单文件版对应测试 `test-edit-delete-sync.py` 15 组全过）。
+
+## 十一、2026-12-01 补充：已读双向同步
+
+- 背景：用户实测编辑同步已生效，但发现两点：① 话题里删消息后对方私聊里还留着（日志显示删除其实已同步 23:38:24，很可能是对方客户端刷新滞后，待用户重进私聊确认）；② **对方是否已读的勾没实时变**——话题里的消息一直是单勾，对方已读私聊也不会变双勾。原因是中继从没标过任何消息为已读：账号既不标私聊已读，也不标话题已读。
+- 实现（与编辑/删除同步共用 `sync_map` 映射，只对本次启动后发出的消息生效）：
+  - 入方向：`post_inbound` 把对方消息发进话题后，调 `_mark_dm_read`（`user_client.send_read_acknowledge(user_id, max_id=dm_msg_id)`）把私聊里那条标已读，对方那边勾变双勾。标已读失败只记日志，不影响中继。
+  - 出方向：新增 `on_user_read` handler（只注册在 userbot 侧，`events.MessageRead` 默认只收“别人读了我发的消息”；`contents=True` 的内容已读、非私聊、无话题、无映射都直接跳过），按对方已读到的最远一条私聊消息（`event.max_id`），在 `sync_map` 里找到对应的最远一条话题消息，调 `_mark_topic_read` 按话题标已读。
+  - `_mark_topic_read` 先走 `messages.readDiscussion(peer=GROUP_ID, msg_id=topic_id, read_max_id=...)`（话题是 thread，`msg_id` 就是话题号）；服务器不接受时退回 `send_read_acknowledge(GROUP_ID, max_id=...)` 整群标已读（可能顺带把别的话题里同号段的消息也标已读，只是勾的状态）。两种路径都记 `[同步诊断]` 日志，实测时看日志就知道走的哪条、勾变没变。
+  - 注意：Telethon 1.46（最新版）的 `messages.readHistory` / `channels.readHistory` 都没有 `top_msg_id` 参数，所以按话题标已读只能靠 `readDiscussion`；如果实测双勾出不来，问题就在这里，再想别的办法。
+- `register()` 返回的 handler 从 7 个变 8 个（新增 `on_user_read`）。
+- 测试：新增 `test-read-sync-merged.py`（5 组全过：readDiscussion、失败回退、无映射/非私聊/内容已读不动作、入站标已读）；`test-edit-delete-sync-merged.py` 已更新（handler 数 8、入站标已读断言，全过）；单文件版对应测试在 `test-read-sync.py`（9 组全过）、`test-edit-delete-sync.py`（15 组全过）。测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。
