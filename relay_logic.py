@@ -28,12 +28,18 @@ from telethon.tl.functions.messages import (
     ForwardMessagesRequest,
     GetForumTopicsRequest,
     ReadDiscussionRequest,
+    SendReactionRequest,
 )
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     InputFolderPeer,
     MessageActionTopicCreate,
     MessageMediaWebPage,
+    PeerChannel,
+    PeerUser,
+    ReactionCustomEmoji,
+    ReactionEmoji,
+    UpdateMessageReactions,
     User,
 )
 
@@ -57,6 +63,7 @@ def register(ctx):
             _sync_index.setdefault(int(_v[2]), set()).add(int(_v[1]))
         except Exception:
             pass
+    reaction_mine.clear()
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
@@ -68,6 +75,9 @@ def register(ctx):
     ctx.user_client.add_event_handler(on_user_deleted, events.MessageDeleted)
     # 已读同步(2026-12-01):对方已读私聊 -> 话题消息标已读(双勾),只注册在 userbot 侧。
     ctx.user_client.add_event_handler(on_user_read, events.MessageRead)
+    # 贴表情同步(2026-12-02):双击消息贴的表情在话题和私聊之间双向同步,
+    # 只注册在 userbot 侧(userbot 同时在群和私聊里,bot 不在私聊里)。
+    ctx.user_client.add_event_handler(on_user_reaction, events.Raw)
     old_task = getattr(ctx, "_update_task", None)
     if old_task is not None:
         old_task.cancel()
@@ -89,6 +99,7 @@ def register(ctx):
         (ctx.bot_client, on_bot_deleted),
         (ctx.user_client, on_user_deleted),
         (ctx.user_client, on_user_read),
+        (ctx.user_client, on_user_reaction),
     ]
 
 
@@ -255,6 +266,10 @@ def remember_relayed(topic_id, msg_id):
 # 旧消息编辑/删除了同步不了。映射只保留最近 2000 对。
 SYNC_MAP_MAX_PAIRS = 2000
 _sync_index = {}  # dm_msg_id -> {user_id,...}:私聊删除事件不带 chat,靠它定位是哪个人的私聊
+# 贴表情同步用:本账号在每条消息上贴了什么,用来从聚合计数里减掉自己的,
+# 剩下的就是对方贴的。只放内存,不持久化。key (side, msg_id),side "t"=话题
+# "d"=私聊;value set of ("e", emoticon) | ("c", document_id)。
+reaction_mine = {}
 
 
 def _remember_sync_pair(topic_msg_id, user_id, dm_msg_id, direction):
@@ -330,6 +345,54 @@ async def _mark_topic_read(user_id, topic_id, max_topic_msg_id):
             C.log(f"[同步诊断] 已读已同步 user={user_id} topic={topic_id} 到 {max_topic_msg_id} (整群)")
         except Exception as e2:
             C.log(f"已读同步失败 user={user_id} topic={topic_id}: {e2!r}")
+
+
+def _reaction_key(reaction):
+    """把一个 Reaction 对象转成可比较的 key;付费星星等不同步,返回 None。"""
+    if reaction is None:
+        return None
+    cls = reaction.__class__.__name__
+    if cls == "ReactionEmoji":
+        return ("e", reaction.emoticon)
+    if cls == "ReactionCustomEmoji":
+        return ("c", int(reaction.document_id))
+    return None  # ReactionPaid / ReactionEmpty 等不同步
+
+
+def _reaction_keys_from_results(results):
+    keys = set()
+    for rc in results or []:
+        if getattr(rc, "count", 0) > 0:
+            k = _reaction_key(getattr(rc, "reaction", None))
+            if k:
+                keys.add(k)
+    return keys
+
+
+def _reactions_to_tl(keys):
+    out = []
+    for k in sorted(keys, key=lambda x: (x[0], str(x[1]))):
+        if k[0] == "e":
+            out.append(ReactionEmoji(emoticon=k[1]))
+        elif k[0] == "c":
+            out.append(ReactionCustomEmoji(document_id=int(k[1])))
+    return out
+
+
+async def _apply_reaction(peer, msg_id, keys, side):
+    """把本账号在 (peer, msg_id) 上的贴表情设成 keys(空集=全部取消)。
+    先乐观更新 reaction_mine 防自己触发的更新回环,失败再还原。"""
+    old = reaction_mine.get((side, int(msg_id)), set())
+    reaction_mine[(side, int(msg_id))] = set(keys)
+    try:
+        if keys:
+            await C.user_client(SendReactionRequest(peer=peer, msg_id=int(msg_id), reaction=_reactions_to_tl(keys)))
+        else:
+            await C.user_client(SendReactionRequest(peer=peer, msg_id=int(msg_id), reaction=None))
+        C.log(f"[同步诊断] 反应已同步 {side} msg={msg_id} -> {sorted(keys, key=lambda x: str(x))}")
+    except Exception as e:
+        reaction_mine[(side, int(msg_id))] = old
+        C.log(f"[同步诊断] 反应同步失败 {side} msg={msg_id}: {e!r}")
 
 
 def resolve_anchor(quote_dm):
@@ -2000,6 +2063,64 @@ async def on_user_read(event):
         C.log(f"[同步诊断] 对方已读跳过:user={user_id} max_dm={max_dm} 无已读映射")
         return
     await _mark_topic_read(user_id, topic_id, max_topic)
+
+
+async def on_user_reaction(event):
+    """贴表情同步:双击消息贴的表情(❤️👍等)在话题和私聊之间双向同步。
+    Telethon 没有现成的反应事件,用 Raw 接 UpdateMessageReactions。
+    更新给的是聚合计数,先减掉本账号自己贴过的(reaction_mine),剩下的
+    就是对方贴的,再原样贴到对面;两边最终收敛成所有表情的并集,删除同理。
+    只注册在 userbot 侧(userbot 同时在群和私聊里)。只有本次启动后发出
+    的消息才有映射,旧消息贴表情同步不了。"""
+    update = event.update
+    if not isinstance(update, UpdateMessageReactions):
+        return
+    peer = update.peer
+    msg_id = int(update.msg_id)
+    results = update.reactions.results if getattr(update, "reactions", None) else []
+    agg = _reaction_keys_from_results(results)
+    # 话题里的反应 -> 同步到私聊
+    if isinstance(peer, PeerChannel):
+        group_channel_id = abs(C.GROUP_ID) - 1000000000000 if C.GROUP_ID and C.GROUP_ID < -1000000000000 else None
+        if group_channel_id is None or int(peer.channel_id) != group_channel_id:
+            return
+        top_msg_id = getattr(update, "top_msg_id", None)
+        if not top_msg_id:
+            return  # 不在话题里(主群),没有映射
+        pair = C.sync_map.get(str(msg_id))
+        if not pair:
+            C.log(f"[同步诊断] 反应跳过:话题消息 {msg_id} 无映射")
+            return
+        user_id, dm_msg_id = int(pair[1]), int(pair[2])
+        mine = reaction_mine.get(("t", msg_id), set())
+        other = agg - mine  # 你贴的
+        target = reaction_mine.get(("d", dm_msg_id), set())
+        if other == target:
+            return  # 已同步,无变化(也是防回环)
+        C.log(f"[同步诊断] 收到反应 话题 msg={msg_id} agg={sorted(agg, key=lambda x: str(x))} 对方贴={sorted(other, key=lambda x: str(x))}")
+        await _apply_reaction(user_id, dm_msg_id, other, "d")
+        return
+    # 私聊里的反应 -> 同步到话题
+    if isinstance(peer, PeerUser):
+        user_id = int(peer.user_id)
+        if not user_id or user_id == C.ME_ID:
+            return
+        topic_msg_id = None
+        for tmid, pair in list(C.sync_map.items()):
+            if int(pair[1]) == user_id and int(pair[2]) == msg_id:
+                topic_msg_id = int(tmid)
+                break
+        if not topic_msg_id:
+            C.log(f"[同步诊断] 反应跳过:私聊消息 {msg_id} user={user_id} 无映射")
+            return
+        mine = reaction_mine.get(("d", msg_id), set())
+        other = agg - mine  # 陌生人贴的
+        target = reaction_mine.get(("t", topic_msg_id), set())
+        if other == target:
+            return
+        C.log(f"[同步诊断] 收到反应 私聊 user={user_id} msg={msg_id} agg={sorted(agg, key=lambda x: str(x))} 对方贴={sorted(other, key=lambda x: str(x))}")
+        await _apply_reaction(C.GROUP_ID, topic_msg_id, other, "t")
+        return
 
 
 async def on_user_deleted(event):

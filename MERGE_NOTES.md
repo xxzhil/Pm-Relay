@@ -144,3 +144,16 @@
   - 注意：Telethon 1.46（最新版）的 `messages.readHistory` / `channels.readHistory` 都没有 `top_msg_id` 参数，所以按话题标已读只能靠 `readDiscussion`；如果实测双勾出不来，问题就在这里，再想别的办法。
 - `register()` 返回的 handler 从 7 个变 8 个（新增 `on_user_read`）。
 - 测试：新增 `test-read-sync-merged.py`（5 组全过：readDiscussion、失败回退、无映射/非私聊/内容已读不动作、入站标已读）；`test-edit-delete-sync-merged.py` 已更新（handler 数 8、入站标已读断言，全过）；单文件版对应测试在 `test-read-sync.py`（9 组全过）、`test-edit-delete-sync.py`（15 组全过）。测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。
+
+## 十二、2026-12-02 补充：贴表情双向同步 + 已读实测问题
+
+- 背景：已读同步上线（0325c515）后用户实测，话题消息的勾还是单勾。查日志：`已读已同步 ... (readDiscussion)` 在 00:02–00:05 之间连续成功 10 次、一次都没走“整群”回退，说明服务器端标已读一直在正常执行，但 Swiftgram 里勾不变——很可能是客户端不刷新/不认话题级已读更新，待用户在官方客户端或重进话题后核对。`readDiscussion` 是目前唯一能按话题标已读的办法（`readHistory` 没有 `top_msg_id`，整群标已读又会把别的话题同号段消息也标已读，只能当失败回退）。
+- 同一天用户又报：双击图片或字句贴表情（❤️👍等）没同步。这功能之前根本没做。
+- 实现（与编辑/删除/已读同步共用 `sync_map` 映射，只对本次启动后发出的消息生效）：
+  - Telethon 1.46 没有现成的反应事件，用 `events.Raw` 接 `UpdateMessageReactions`（`peer` + `msg_id` + `top_msg_id` + `reactions.results` 聚合计数）；发送用 `messages.SendReactionRequest`（`reaction=[ReactionEmoji(...)]`，传 `reaction=None` 就是取消）。
+  - 更新给的是聚合计数（含本账号自己之前同步过去的），所以用 `reaction_mine`（只放内存，`(side, msg_id) -> set`，`side` 是 `t` 话题 / `d` 私聊）记下本账号在每条消息上贴了什么，收到更新时先减掉自己的，剩下的就是对方贴的，再原样贴到对面。两边最终收敛成所有表情的并集，删除同理；自己触发的更新靠 `reaction_mine` 直接判为“已同步”跳过，不会循环。
+  - 表情用 key 表示：`("e", emoticon)` 是普通表情，`("c", document_id)` 是自定义表情（按 document_id 同步）；付费星星（`ReactionPaid`）不同步，直接跳过。`reaction_mine` 不持久化，重启后为空，极少数情况下可能多同步一次，无大碍。
+  - 话题里的反应（`PeerChannel` 且 `channel_id` 是中继群、`top_msg_id` 是话题号）→ 查 `sync_map` 找私聊消息号，贴到私聊；私聊里的反应（`PeerUser`）→ 扫 `sync_map` 找话题消息号，贴到话题。无映射、别的群、不在话题里的反应都直接跳过（记一条 `[同步诊断]` 日志）。
+  - 只注册在 userbot 侧（userbot 同时在群和私聊里，bot 不在私聊里）。
+- `register()` 返回的 handler 从 8 个变 9 个（新增 `on_user_reaction`）。
+- 测试：新增 `test-reaction-sync-merged.py`（10 组全过：双向同步、回环不动作、取消同步、无映射/别的群不动作、自定义表情、付费星星不同步、非反应更新不动作）；`test-read-sync-merged.py` 已更新（handler 数 9，全过）；单文件版对应测试在 `test-reaction-sync.py`（13 组全过）、`test-read-sync.py`（9 组全过）、`test-edit-delete-sync.py`（15 组全过）。测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。
