@@ -114,3 +114,15 @@
 - **`.id siy` 的注册时间是估算**：基于 ID 的 14 点插值，与 `.id` 插件同公式；新号段超出插值表时用首尾两点外推。
 - **共享黑名单频道需公开可读**：订阅方用自己的账号读频道最近 200 条；频道若是私有的，订阅方须先加入。
 - **版本自查默认仓库是 `xxzhil/Pm-Relay`**：仓库还没建好前，`check_update` 会失败并只记日志，不影响中继；建好后把代码推上去即可。
+
+## 九、2026-12-01 补充：编辑/删除双向同步
+
+- 背景：用户报 bug——话题里编辑/删除自己发过的消息，对方私聊里那条原封不动（实测截图：话题里删掉的「这句话要改。你看」在对方私聊里还留着）。原因是旧代码只记了 `fwd_map` / `sent_map`（供引用定位），从没监听过编辑/删除事件。
+- 实现：`state3.json` 新增 `sync_map`（话题消息 ID -> `["out"|"in", user_id, 私聊消息ID]`）与 `sync_rev`（`user_id:dm_msg_id` -> 话题消息 ID，仅 incoming），`post_inbound` / `send_outbound` 发出消息时记映射（只保留最近 2000 对，超了从最旧的删）；`register()` 注册 4 个新 handler（热重载时一并换，返回列表里有 7 个）：
+  - `on_bot_edited`（bot 侧，MessageEdited）：用户在话题里改自己发的消息 -> `user_client.edit_message` 改对方私聊里的对应消息；对方发来的副本（"in"）不碰。
+  - `on_user_edited`（userbot 侧，MessageEdited）：对方在私聊里改消息 -> `bot_client.edit_message` 改话题里的副本（副本是 bot 发的，只能 bot 改）。
+  - `on_bot_deleted`（bot 侧，MessageDeleted）：群里删消息只归 bot 侧处理（userbot 侧也会收到同一条，注册两边会重复执行）；用户删自己发的 -> 删对方私聊对应消息，删副本只清映射。
+  - `on_user_deleted`（userbot 侧，MessageDeleted）：私聊删除事件不带 chat 信息，靠内存索引（dm 消息号 -> 用户）定位；一个消息号同时对应多个人时跳过；对方删自己的消息 -> 删话题副本，对方删我发的消息时话题那条留着。
+- 群编辑/群删除只注册一边、另一边忽略，是刻意防重复：userbot 和 bot 都在群里，同一条更新两边都会收到。
+- 限制（与单文件版一致）：只有本次启动后发出的消息才有映射；媒体消息只同步文字说明，换图同步不了；私聊删除事件不带 chat，歧义时跳过。
+- 测试：`test-edit-delete-sync-merged.py`（假 ctx + 假 client，10 组用例全过）；单文件版对应测试在 `test-edit-delete-sync.py`（15 组全过）。两个测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。

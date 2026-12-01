@@ -45,9 +45,26 @@ C = None  # 核心注入的上下文(register 时赋值)
 def register(ctx):
     global C
     C = ctx
+    # 编辑/删除同步映射:热重载后模块是新的,内存索引从 state 重建。
+    if not hasattr(C, "sync_map"):
+        C.sync_map = C.state.setdefault("sync_map", {})
+    if not hasattr(C, "sync_rev"):
+        C.sync_rev = C.state.setdefault("sync_rev", {})
+    _sync_index.clear()
+    for _v in list(C.sync_map.values()):
+        try:
+            _sync_index.setdefault(int(_v[2]), set()).add(int(_v[1]))
+        except Exception:
+            pass
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
+    # 编辑/删除同步(2026-12-01):群编辑/群删除只注册在 bot 侧,
+    # 私聊编辑/删除只注册在 userbot 侧——两边都会收到同一条更新,注册两边会重复执行。
+    ctx.bot_client.add_event_handler(on_bot_edited, events.MessageEdited(incoming=True))
+    ctx.user_client.add_event_handler(on_user_edited, events.MessageEdited(incoming=True))
+    ctx.bot_client.add_event_handler(on_bot_deleted, events.MessageDeleted)
+    ctx.user_client.add_event_handler(on_user_deleted, events.MessageDeleted)
     old_task = getattr(ctx, "_update_task", None)
     if old_task is not None:
         old_task.cancel()
@@ -64,6 +81,10 @@ def register(ctx):
         (ctx.user_client, on_user_incoming),
         (ctx.user_client, on_user_outgoing),
         (ctx.bot_client, on_bot_incoming),
+        (ctx.bot_client, on_bot_edited),
+        (ctx.user_client, on_user_edited),
+        (ctx.bot_client, on_bot_deleted),
+        (ctx.user_client, on_user_deleted),
     ]
 
 
@@ -223,6 +244,60 @@ def remember_relayed(topic_id, msg_id):
     if len(lst) > 1000:
         del lst[: len(lst) - 1000]
     C.save_json(C.STATE_PATH, C.state)
+
+
+# ---- 编辑/删除同步(2026-12-01):话题消息 <-> 私聊消息的映射 ----
+# 只有本次启动后发出的消息才有映射(映射存在 state 里,重部署/删 state 后丢失),
+# 旧消息编辑/删除了同步不了。映射只保留最近 2000 对。
+SYNC_MAP_MAX_PAIRS = 2000
+_sync_index = {}  # dm_msg_id -> {user_id,...}:私聊删除事件不带 chat,靠它定位是哪个人的私聊
+
+
+def _remember_sync_pair(topic_msg_id, user_id, dm_msg_id, direction):
+    """记一对中继消息的映射。direction "out":话题里用户打的字 -> 发给对方的私聊消息;
+    direction "in":对方私聊原消息 -> 话题里的副本。"""
+    C.sync_map[str(topic_msg_id)] = [direction, int(user_id), int(dm_msg_id)]
+    if direction == "in":
+        C.sync_rev[f"{user_id}:{dm_msg_id}"] = int(topic_msg_id)
+    _sync_index.setdefault(int(dm_msg_id), set()).add(int(user_id))
+    if len(C.sync_map) > SYNC_MAP_MAX_PAIRS:
+        for k in list(C.sync_map)[:500]:
+            _forget_sync_pair(topic_msg_id=int(k), save=False)
+    C.save_json(C.STATE_PATH, C.state)
+
+
+def _forget_sync_pair(topic_msg_id=None, user_id=None, dm_msg_id=None, save=True):
+    """删一对映射(同步删除后清理,避免下次再查到已删的消息)。"""
+    if topic_msg_id is not None:
+        pair = C.sync_map.pop(str(topic_msg_id), None)
+        if pair:
+            _u, _d = pair[1], pair[2]
+            if pair[0] == "in":
+                C.sync_rev.pop(f"{_u}:{_d}", None)
+            s = _sync_index.get(_d)
+            if s:
+                s.discard(_u)
+                if not s:
+                    _sync_index.pop(_d, None)
+    elif user_id is not None and dm_msg_id is not None:
+        tid = C.sync_rev.pop(f"{user_id}:{dm_msg_id}", None)
+        if tid is not None:
+            C.sync_map.pop(str(tid), None)
+        s = _sync_index.get(int(dm_msg_id))
+        if s:
+            s.discard(int(user_id))
+            if not s:
+                _sync_index.pop(int(dm_msg_id), None)
+    if save:
+        C.save_json(C.STATE_PATH, C.state)
+
+
+def _topic_user(topic_id):
+    """话题 ID 反查用户 ID(编辑/删除同步要知道往哪个私聊发)。"""
+    for uid, tid in C.topics.items():
+        if int(tid) == int(topic_id):
+            return int(uid)
+    return None
 
 
 def resolve_anchor(quote_dm):
@@ -628,6 +703,8 @@ async def post_inbound(sender, msg, topic_id):
     if sent is not None and getattr(sent, "id", None):
         C.fwd_map[str(sent.id)] = msg.id
         _cap(C.fwd_map)
+        # 记映射:对方私聊原消息 <-> 话题里的副本,编辑/删除同步靠它
+        _remember_sync_pair(sent.id, sender.id, msg.id, "in")
         C.save_json(C.STATE_PATH, C.state)
     C.dedup_log(f"转发私聊 user={sender.id} -> topic={topic_id} msg={msg.id}")
     C.log(f"已发话题 user={sender.id} topic={topic_id} msg={msg.id}")
@@ -703,6 +780,8 @@ async def send_outbound(msg, user_id, topic_id):
     if sent_dm is not None and getattr(sent_dm, "id", None):
         C.sent_map[str(sent_dm.id)] = msg.id
         _cap(C.sent_map)
+        # 记映射:话题里这条消息 <-> 对方私聊里的这条,编辑/删除同步靠它
+        _remember_sync_pair(msg.id, user_id, sent_dm.id, "out")
         C.save_json(C.STATE_PATH, C.state)
     C.log(f"回复已发出 topic={topic_id} -> user={user_id}")
 
@@ -1711,3 +1790,157 @@ async def on_user_outgoing(event):
     topic_id = getattr(rt, "top_msg_id", None) if rt is not None else None
     if topic_id and event.message.id in C.relayed.get(str(topic_id), []):
         return
+
+
+# ---------- 编辑/删除同步(2026-12-01) ----------
+# 用户在话题里编辑/删除自己发过的消息 -> 对方私聊里的对应消息同步改/删;
+# 对方在私聊里编辑/删除 -> 话题里的对应副本同步改/删。
+# 只有本次启动后发出的消息才有映射;媒体消息只同步文字说明,换图本身同步不了。
+
+
+async def on_bot_edited(event):
+    """机器人侧看到用户在话题里编辑了自己发过的消息 -> 同步编辑对方私聊里的对应消息。
+    只注册在 bot 侧(userbot 侧也会收到同一条编辑,注册两边会重复执行)。"""
+    msg = event.message
+    if event.chat_id != C.GROUP_ID:
+        return
+    sender = await event.get_sender()
+    if sender is None or sender.id != C.ME_ID:
+        return  # 只处理用户自己的编辑(bot 自己的/别人的不动)
+    if is_replay(msg):
+        return
+    rt = getattr(msg, "reply_to", None)
+    topic_id = getattr(rt, "reply_to_top_id", None) if rt else None
+    if not topic_id:
+        return
+    if msg.id in C.relayed.get(str(topic_id), []):
+        return  # 服务自己发进话题的消息不参与同步
+    pair = C.sync_map.get(str(msg.id))
+    if not pair or pair[0] != "out":
+        return  # 没映射(启动前发的),或对方发来的副本(不替对方改他原消息)
+    user_id = _topic_user(topic_id)
+    if user_id is None or pair[1] != user_id:
+        return
+    dm_id = pair[2]
+    try:
+        new_text = getattr(msg, "text", None) or ""
+        media = getattr(msg, "media", None)
+        if isinstance(media, MessageMediaWebPage):
+            media = None
+        if media:
+            if not new_text:
+                return  # 媒体消息只改了图/清了说明,没法同步
+            await C.user_client.edit_message(user_id, dm_id, text=new_text)
+        elif new_text:
+            try:
+                await C.user_client.edit_message(
+                    user_id, dm_id, text=new_text,
+                    formatting_entities=getattr(msg, "entities", None) or None,
+                )
+            except Exception:
+                await C.user_client.edit_message(user_id, dm_id, text=new_text)
+        else:
+            return
+        C.log(f"编辑已同步 topic={topic_id} msg={msg.id} -> user={user_id} dm={dm_id}")
+    except Exception as e:
+        C.log(f"编辑同步失败 topic={topic_id} msg={msg.id}: {e!r}")
+
+
+async def on_user_edited(event):
+    """对方在私聊里编辑了消息 -> 同步编辑话题里的对应副本(机器人发的,用 bot 改)。"""
+    if not event.is_private:
+        return
+    sender = await event.get_sender()
+    if sender is None or getattr(sender, "bot", False):
+        return
+    if is_replay(event.message):
+        return
+    topic_msg_id = C.sync_rev.get(f"{sender.id}:{event.message.id}")
+    if not topic_msg_id:
+        return
+    try:
+        new_text = getattr(event.message, "text", None) or ""
+        media = getattr(event.message, "media", None)
+        if isinstance(media, MessageMediaWebPage):
+            media = None
+        if media and not new_text:
+            return
+        if not new_text and not media:
+            return
+        if media:
+            await C.bot_client.edit_message(
+                C.GROUP_ID, topic_msg_id, text=new_text)
+        else:
+            try:
+                await C.bot_client.edit_message(
+                    C.GROUP_ID, topic_msg_id, text=new_text,
+                    formatting_entities=getattr(event.message, "entities", None) or None,
+                )
+            except Exception:
+                await C.bot_client.edit_message(
+                    C.GROUP_ID, topic_msg_id, text=new_text)
+        C.log(f"对方编辑已同步 user={sender.id} dm={event.message.id} -> topic msg={topic_msg_id}")
+    except Exception as e:
+        C.log(f"对方编辑同步失败 user={sender.id} dm={event.message.id}: {e!r}")
+
+
+async def on_bot_deleted(event):
+    """群里删除同步:只注册在 bot 侧(userbot 侧也会收到同一条删除,注册两边会重复执行)。
+    用户删自己发的消息 -> 删对方私聊里的对应消息;
+    删的是对方发来的副本时只清映射,不删对方原消息。"""
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id != C.GROUP_ID:
+        return
+    deleted = list(getattr(event, "deleted_ids", []) or [])
+    if not deleted:
+        return
+    changed = False
+    for mid in deleted:
+        pair = C.sync_map.get(str(mid))
+        if not pair:
+            continue
+        if pair[0] == "out":
+            try:
+                await C.user_client.delete_messages(pair[1], pair[2])
+                C.log(f"删除已同步 topic msg={mid} -> user={pair[1]} dm={pair[2]}")
+            except Exception as e:
+                C.log(f"删除同步失败 topic msg={mid}: {e!r}")
+        # "in" 的只清映射,不删对方原消息
+        _forget_sync_pair(topic_msg_id=mid, save=False)
+        changed = True
+    if changed:
+        C.save_json(C.STATE_PATH, C.state)
+
+
+async def on_user_deleted(event):
+    """私聊删除同步:只注册在 userbot 侧(bot 不在私聊里)。
+    对方删自己的消息 -> 删话题里的对应副本;
+    对方删的是我发给他的消息时,话题里那条留着(自己的发送记录不替对方擦)。
+    群里的删除事件 userbot 侧也会收到,这里直接忽略(归 bot 侧处理)。
+    私聊删除事件不带 chat 信息,靠映射反查:一个私聊消息号同时对应多个人时无法定位,直接跳过。"""
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id is not None:
+        return
+    deleted = list(getattr(event, "deleted_ids", []) or [])
+    if not deleted:
+        return
+    changed = False
+    for mid in deleted:
+        users = _sync_index.get(int(mid), set())
+        if len(users) != 1:
+            if len(users) > 1:
+                C.log(f"私聊删除无法定位:消息号 {mid} 同时对应 {len(users)} 个人,跳过")
+            continue
+        user_id = next(iter(users))
+        topic_msg_id = C.sync_rev.get(f"{user_id}:{mid}")
+        if not topic_msg_id:
+            continue  # 对方删的是我发给他的消息,话题里那条留着不动
+        try:
+            await C.user_client.delete_messages(C.GROUP_ID, topic_msg_id)
+            C.log(f"对方删除已同步 user={user_id} dm={mid} -> topic msg={topic_msg_id}")
+        except Exception as e:
+            C.log(f"对方删除同步失败 user={user_id} dm={mid}: {e!r}")
+        _forget_sync_pair(user_id=user_id, dm_msg_id=mid, save=False)
+        changed = True
+    if changed:
+        C.save_json(C.STATE_PATH, C.state)

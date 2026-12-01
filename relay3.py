@@ -129,6 +129,9 @@ blocked = state.setdefault("blocked", {})  # str(user_id) -> {"name","at"}
 spam_seen = state.setdefault("spam_seen", [])
 fwd_map = state.setdefault("fwd_map", {})  # str(话题消息ID) -> 私聊消息ID
 sent_map = state.setdefault("sent_map", {})  # str(私聊消息ID) -> 话题消息ID
+# 编辑/删除同步映射(2026-12-01 新增):话题消息 <-> 私聊消息,方向 + 对方 ID 都记下来。
+sync_map = state.setdefault("sync_map", {})  # str(话题消息ID) -> ["out"|"in", user_id, 私聊消息ID]
+sync_rev = state.setdefault("sync_rev", {})  # f"{user_id}:{dm_msg_id}" -> 话题消息ID (仅 incoming)
 titles = state.setdefault("titles", {})  # str(user_id) -> 话题当前标题,供改名同步(2026-11-25)
 # 合并版新增(2026-12-01):隔离复查名单 + 本服务发进话题的消息 ID(防回环)。
 quarantined = state.setdefault("quarantined", {})  # str(user_id) -> {"name","at","count","reasons","sample"}
@@ -176,6 +179,8 @@ ctx = types.SimpleNamespace(
     spam_seen=spam_seen,
     fwd_map=fwd_map,
     sent_map=sent_map,
+    sync_map=sync_map,
+    sync_rev=sync_rev,
     titles=titles,
     STATE_PATH=STATE_PATH,
     GROUP_ID=GROUP_ID,
