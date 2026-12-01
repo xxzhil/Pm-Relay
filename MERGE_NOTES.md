@@ -126,3 +126,10 @@
 - 群编辑/群删除只注册一边、另一边忽略，是刻意防重复：userbot 和 bot 都在群里，同一条更新两边都会收到。
 - 限制（与单文件版一致）：只有本次启动后发出的消息才有映射；媒体消息只同步文字说明，换图同步不了；私聊删除事件不带 chat，歧义时跳过。
 - 测试：`test-edit-delete-sync-merged.py`（假 ctx + 假 client，10 组用例全过）；单文件版对应测试在 `test-edit-delete-sync.py`（15 组全过）。两个测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。
+
+## 十、2026-12-01 补充：编辑/删除同步的诊断日志
+
+- 用户实测编辑不同步（话题里改了，对方私聊里没变），但日志里没有任何同步尝试——handler 的提前返回都没有记日志，分不清是事件没进来还是映射没对上。
+- 本次改动：`_remember_sync_pair` 记映射时记一行 `[同步诊断] 记映射 ...`；`on_bot_edited` / `on_user_edited` / `on_bot_deleted` / `on_user_deleted` 入口记一行，**每个提前返回都记原因**（chat 不对 / 重放 / 取不到 topic / 无映射 / 用户对不上等），前缀统一 `[同步诊断]`，方便 grep。稳定后可精简或删掉。
+- 顺手修了一个小地方：`on_bot_edited` 取 topic 时也加上了与 `on_bot_incoming` 同款的兜底（`reply_to_top_id` 缺失时按论坛话题取 `reply_to_msg_id`），之前只有 `reply_to_top_id` 一条路。
+- 测试：`test-edit-delete-sync-merged.py` 全过（单文件版对应测试 `test-edit-delete-sync.py` 15 组全过）。

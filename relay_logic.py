@@ -257,6 +257,8 @@ def _remember_sync_pair(topic_msg_id, user_id, dm_msg_id, direction):
     """记一对中继消息的映射。direction "out":话题里用户打的字 -> 发给对方的私聊消息;
     direction "in":对方私聊原消息 -> 话题里的副本。"""
     C.sync_map[str(topic_msg_id)] = [direction, int(user_id), int(dm_msg_id)]
+    # [同步诊断]映射记录日志,定位编辑/删除不同步时先确认映射在不在;稳定后可删
+    C.log(f"[同步诊断] 记映射 {direction} topic_msg={topic_msg_id} user={user_id} dm={dm_msg_id}")
     if direction == "in":
         C.sync_rev[f"{user_id}:{dm_msg_id}"] = int(topic_msg_id)
     _sync_index.setdefault(int(dm_msg_id), set()).add(int(user_id))
@@ -1802,24 +1804,42 @@ async def on_bot_edited(event):
     """机器人侧看到用户在话题里编辑了自己发过的消息 -> 同步编辑对方私聊里的对应消息。
     只注册在 bot 侧(userbot 侧也会收到同一条编辑,注册两边会重复执行)。"""
     msg = event.message
+    # [同步诊断]每个提前返回都记原因,定位编辑不同步时看卡在哪一步;稳定后可精简
+    _rt = getattr(msg, "reply_to", None)
+    _top = getattr(_rt, "reply_to_top_id", None) if _rt else None
+    C.log(f"[同步诊断] 收到话题编辑 chat={event.chat_id} msg={msg.id} "
+          f"reply_to={'有' if _rt else '无'} top_msg_id={_top} "
+          f"forum_topic={getattr(_rt, 'forum_topic', None)} replay={is_replay(msg)}")
     if event.chat_id != C.GROUP_ID:
+        C.log(f"[同步诊断] 话题编辑跳过:chat {event.chat_id} 不是中继群")
         return
     sender = await event.get_sender()
     if sender is None or sender.id != C.ME_ID:
+        C.log(f"[同步诊断] 话题编辑跳过:发件人不是本人 sender={getattr(sender, 'id', None)}")
         return  # 只处理用户自己的编辑(bot 自己的/别人的不动)
     if is_replay(msg):
+        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 是重放旧消息")
         return
     rt = getattr(msg, "reply_to", None)
     topic_id = getattr(rt, "reply_to_top_id", None) if rt else None
     if not topic_id:
+        # 与 on_bot_incoming 同款兜底:reply_to_top_id 缺失时按论坛话题取 reply_to_msg_id
+        topic_id = (getattr(msg, "reply_to_msg_id", None)
+                    if getattr(rt, "forum_topic", False) else None)
+    if not topic_id:
+        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 取不到 topic_id")
         return
     if msg.id in C.relayed.get(str(topic_id), []):
+        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 是服务自己发的")
         return  # 服务自己发进话题的消息不参与同步
     pair = C.sync_map.get(str(msg.id))
     if not pair or pair[0] != "out":
+        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 无映射 pair={pair}")
         return  # 没映射(启动前发的),或对方发来的副本(不替对方改他原消息)
     user_id = _topic_user(topic_id)
     if user_id is None or pair[1] != user_id:
+        C.log(f"[同步诊断] 话题编辑跳过:topic={topic_id} 查不到用户或与映射不符 "
+              f"user_id={user_id} pair_user={pair[1]}")
         return
     dm_id = pair[2]
     try:
@@ -1848,15 +1868,22 @@ async def on_bot_edited(event):
 
 async def on_user_edited(event):
     """对方在私聊里编辑了消息 -> 同步编辑话题里的对应副本(机器人发的,用 bot 改)。"""
+    # [同步诊断]每个提前返回都记原因;稳定后可精简
+    C.log(f"[同步诊断] 收到私聊编辑 chat={event.chat_id} msg={event.message.id} "
+          f"is_private={event.is_private} replay={is_replay(event.message)}")
     if not event.is_private:
+        C.log(f"[同步诊断] 私聊编辑跳过:chat={event.chat_id} 不是私聊")
         return
     sender = await event.get_sender()
     if sender is None or getattr(sender, "bot", False):
+        C.log(f"[同步诊断] 私聊编辑跳过:发件人为空或是机器人 sender={sender}")
         return
     if is_replay(event.message):
+        C.log(f"[同步诊断] 私聊编辑跳过:msg={event.message.id} 是重放旧消息")
         return
     topic_msg_id = C.sync_rev.get(f"{sender.id}:{event.message.id}")
     if not topic_msg_id:
+        C.log(f"[同步诊断] 私聊编辑跳过:user={sender.id} dm={event.message.id} 无映射")
         return
     try:
         new_text = getattr(event.message, "text", None) or ""
@@ -1892,6 +1919,8 @@ async def on_bot_deleted(event):
     if chat_id != C.GROUP_ID:
         return
     deleted = list(getattr(event, "deleted_ids", []) or [])
+    # [同步诊断]删除事件入口日志;稳定后可删
+    C.log(f"[同步诊断] 收到删除事件 chat={chat_id} ids={deleted}")
     if not deleted:
         return
     changed = False
@@ -1922,6 +1951,8 @@ async def on_user_deleted(event):
     if chat_id is not None:
         return
     deleted = list(getattr(event, "deleted_ids", []) or [])
+    # [同步诊断]删除事件入口日志;稳定后可删
+    C.log(f"[同步诊断] 收到私聊删除事件 ids={deleted}")
     if not deleted:
         return
     changed = False
