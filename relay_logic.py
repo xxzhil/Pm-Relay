@@ -77,7 +77,8 @@ def register(ctx):
     ctx.user_client.add_event_handler(on_user_read, events.MessageRead)
     # 贴表情同步(2026-12-02):双击消息贴的表情在话题和私聊之间双向同步,
     # 只注册在 userbot 侧(userbot 同时在群和私聊里,bot 不在私聊里)。
-    ctx.user_client.add_event_handler(on_user_reaction, events.Raw)
+    # Raw 事件本身就是原始 Update,types 限定只收 UpdateMessageReactions。
+    ctx.user_client.add_event_handler(on_user_reaction, events.Raw(types=UpdateMessageReactions))
     old_task = getattr(ctx, "_update_task", None)
     if old_task is not None:
         old_task.cancel()
@@ -2068,11 +2069,13 @@ async def on_user_read(event):
 async def on_user_reaction(event):
     """贴表情同步:双击消息贴的表情(❤️👍等)在话题和私聊之间双向同步。
     Telethon 没有现成的反应事件,用 Raw 接 UpdateMessageReactions。
-    更新给的是聚合计数,先减掉本账号自己贴过的(reaction_mine),剩下的
-    就是对方贴的,再原样贴到对面;两边最终收敛成所有表情的并集,删除同理。
+    注意 Raw 事件本身就是原始 Update 对象,没有 .update 包装;types 参数
+    已限定只收反应更新。更新给的是聚合计数,先减掉本账号自己贴过的
+    (reaction_mine),剩下的就是对方贴的,再原样贴到对面;两边最终收敛成
+    所有表情的并集,删除同理。
     只注册在 userbot 侧(userbot 同时在群和私聊里)。只有本次启动后发出
     的消息才有映射,旧消息贴表情同步不了。"""
-    update = event.update
+    update = event
     if not isinstance(update, UpdateMessageReactions):
         return
     peer = update.peer
