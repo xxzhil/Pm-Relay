@@ -178,3 +178,10 @@
 - **合并版特有**：`_do_block(report=True)` 会调 `post_shared_report` 发共享黑名单频道（上游没有这一步），确认里按共享结果追加一行（“已发到共享黑名单频道……”/“共享黑名单频道未配置……”/“共享频道发送失败……”）；隔离 `/report` 仍走原分支（带 reasons/sample 当举报证据），只补了 `block_user` + `_block_cleanup`。**行为变化（线上版同步改了）**：线上单文件版之前 `/block` / `/report` 只记本地名单、从不调 Telegram `BlockRequest`（确认文案写的是“他那边不会有任何察觉”）；这次按上游/合并版对齐，改成真拉黑（`BlockRequest`）+ 真删话题，`/unblock` 也补了 `UnblockRequest`，确认文案改成“对方已拉入 Telegram 官方黑名单”。线上版的 `/dm` 仍是菜单里有、实现没有（旧缺口，本次没动）。
 - **诊断日志清理**：合并版删了 32 处、线上版删了 29 处 `[同步诊断]`（事件入口日志和每个提前返回的原因日志全删；失败类日志保留但去掉前缀，如“标已读失败”“反应同步失败”“readDiscussion 失败”）。以后再出同步问题，靠“编辑已同步/删除已同步”等正常日志 + 映射本身定位，不再加临时诊断。
 - 测试：`test-upstream-sync-merged.py` 重写成 39 组全过（新格式 /topics、_del_cmd 1 秒删、_do_block、话题内 /block /report、信息卡按钮 t:block、对账跳过已拉黑、/topics 跳过已拉黑、列表 5 分钟自动删、信息卡按钮、源码无诊断日志）；`test-upstream-sync-live.py` 重写成 36 组全过；回归 `test-edit-delete-sync-merged.py`（15 组）、`test-reaction-sync-merged.py`、`test-read-sync-merged.py`、`test-edit-delete-sync.py`（15 组）、`test-reaction-sync.py`（13 组）、`test-read-sync.py`（9 组）、`test-report-shared.py`（/report 确认改到 General 的新断言）、`test-id-siy-relay.py` 全过。测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。
+
+## 十五、2026-12-02 补充：自动归档脏标记修复（宋城实例）
+
+- **背景**：用户 2026-12-02 19:04 报“私聊又没自动归档，还有消息推送”。宋城 南坤 user=8244601956，话题 4307：19:03:20 新建话题时归档成功，但随后双方来回发消息（19:03:26/:29/:54、19:04:40 对方发来，19:03:44/:59 本号在话题里回复），私聊一直留在主列表，推送也跟着来。
+- **根因**：2026-11-30 为防 FloodWait（实测 3161 秒）加的 `ARCHIVE_MIN_INTERVAL=600` 按“上次归档成功时间”去重；但 Telegram 里任何新消息（对方发来或本号发出）都会把已归档私聊顶回主列表，19:03:20 之后的所有“保持归档”调用都在 10 分钟窗口内被跳过，要到 19:13:20 之后有新活动才会重新归档。
+- **修复**：脏标记 + 60 秒节流。新增 `_archive_dirty`（set）+ `mark_archive_dirty(user_id)`：收到私聊（`on_incoming`/`on_user_incoming`，重放/拉黑/联系人等提前返回之后）与本号回复发出后都标记；`maybe_archive` 只有“最近归档过且之后无活动”才跳过（返回 True），有新活动但距上次调用不到 60 秒先跳过（返回 False，脏标记保留，下次活动再试），超过 60 秒重新调接口，成功后清脏标记。`ARCHIVE_MIN_INTERVAL` 由 600 改成 60（实测触发 FloodWait 的是“同一用户 1 分钟内多次调用”，60 秒间隔正好避开；撞上限流仍有 `_archive_blocked_until` 兜底）。线上单文件版 `relay.py` 与合并版 `relay_logic.py` 同步改。
+- 测试：新增 `test-archive-dirty.py`（8 组全过，两版都跑：首次归档调接口、无活动跳过、脏标记 60 秒内跳过且保留、脏标记超 60 秒重新归档、FloodWait 退避窗口、联系人不归档、宋城时间线回放 +80s 重新归档）。测试文件在 `~/workspace/mibot-ids-build/`，不在仓库里。

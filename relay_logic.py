@@ -560,15 +560,26 @@ def _del_cmd(msg):
 
 
 # ---------- 自动归档(带限流) ----------
-ARCHIVE_MIN_INTERVAL = 600  # 同一用户两次归档调用最短间隔(秒)
+ARCHIVE_MIN_INTERVAL = 60  # 同一用户两次归档调用最短间隔(秒)
 _archive_blocked_until = 0.0  # FloodWait 解禁时间戳(单调时间);在此之前跳过所有归档调用
 _archive_last_ok = {}  # user_id -> 上次归档成功的时间戳(单调时间)
+_archive_dirty = set()  # user_id: 上次归档成功后又有新活动(对方发来或本号发出),需重新归档
+
+
+def mark_archive_dirty(user_id):
+    """标记该用户的私聊在上次归档后又有活动(已被顶回主列表),下次
+    maybe_archive 不再按"已归档"跳过。"""
+    _archive_dirty.add(user_id)
 
 
 async def maybe_archive(user, verbose=True):
-    """非联系人私聊归档(移到归档文件夹 folder_id=1),返回是否执行了归档。
+    """非联系人私聊归档(移到归档文件夹 folder_id=1),返回本次是否确认已归档。
     联系人(含互为联系人)不归档。失败只记日志,不影响转发。
-    节流:EditPeerFoldersRequest 限流很严,同一用户 10 分钟内成功归档过就跳过;
+    节流:EditPeerFoldersRequest 限流很严,同一用户 1 分钟内多次调用、或短时间
+    内几十次调用就会触发 FloodWait(实测 3161 秒)。2026-12-02 之前是"10 分钟
+    内成功过就跳过",但新消息会把已归档私聊顶回主列表,导致活跃对话里 10 分钟
+    都归不回去(2026-12-02 宋城 8244601956 实例)。现在改脏标记:有新活动就标
+    记,只有"最近归档过且之后无活动"才跳过;真正调接口时同一用户至少间隔 60 秒。
     撞上 FloodWait 后记下解禁时间,窗口内不再调用,只记一次,不刷屏。"""
     global _archive_blocked_until
     if is_contact_user(user):
@@ -578,13 +589,16 @@ async def maybe_archive(user, verbose=True):
         return False
     last = _archive_last_ok.get(user.id)
     if last is not None and now - last < ARCHIVE_MIN_INTERVAL:
-        return True  # 10 分钟内已归档过,视为已归档,不再调用
+        if user.id not in _archive_dirty:
+            return True  # 最近归档过且之后无活动,视为已归档,不再调用
+        return False  # 有新活动但距上次调用不到 60 秒,先跳过(脏标记保留,下次活动再试)
     try:
         peer = await C.user_client.get_input_entity(user)
         await C.user_client(
             EditPeerFoldersRequest(folder_peers=[InputFolderPeer(peer=peer, folder_id=1)])
         )
         _archive_last_ok[user.id] = now
+        _archive_dirty.discard(user.id)
         if verbose:
             C.log(f"已自动归档非联系人私聊 user={user.id}")
         return True
@@ -1795,6 +1809,8 @@ async def on_user_incoming(event):
         C.log(f"跳过重放的旧私聊 user={sender.id} msg={event.message.id}")
         return
     is_contact = is_contact_user(sender)
+    if not is_contact:
+        mark_archive_dirty(sender.id)  # 新消息会把归档顶回主列表,标记待重新归档
     key = str(sender.id)
     is_new = key not in C.topics
     # 广告打分只针对陌生人(联系人不打分);已被隔离的发信人直接进隔离复查。
@@ -2070,6 +2086,7 @@ async def on_bot_incoming(event):
         return  # Muse 空间等其他话题,不碰
     try:
         await send_outbound(msg, user_id, int(topic_id))
+        mark_archive_dirty(user_id)  # 本号回复会把私聊带回主列表,标记待重新归档
     except Exception as e:
         C.log(f"回复失败 topic={topic_id} user={user_id}: {e!r}")
         try:
