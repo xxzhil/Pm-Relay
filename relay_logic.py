@@ -12,16 +12,19 @@
 
 import asyncio
 import html
+import json
 import random
 import re
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
 from telethon import Button, events
 from telethon.errors import FloodWaitError
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.channels import GetParticipantRequest
-from telethon.tl.functions.contacts import BlockRequest, SearchRequest, UnblockRequest
+from telethon.tl.functions.contacts import BlockRequest, GetBlockedRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import (
     CreateForumTopicRequest,
@@ -311,8 +314,6 @@ def _remember_sync_pair(topic_msg_id, user_id, dm_msg_id, direction):
     """记一对中继消息的映射。direction "out":话题里用户打的字 -> 发给对方的私聊消息;
     direction "in":对方私聊原消息 -> 话题里的副本。"""
     C.sync_map[str(topic_msg_id)] = [direction, int(user_id), int(dm_msg_id)]
-    # [同步诊断]映射记录日志,定位编辑/删除不同步时先确认映射在不在;稳定后可删
-    C.log(f"[同步诊断] 记映射 {direction} topic_msg={topic_msg_id} user={user_id} dm={dm_msg_id}")
     if direction == "in":
         C.sync_rev[f"{user_id}:{dm_msg_id}"] = int(topic_msg_id)
     _sync_index.setdefault(int(dm_msg_id), set()).add(int(user_id))
@@ -362,7 +363,7 @@ async def _mark_dm_read(user_id, dm_id):
     try:
         await C.user_client.send_read_acknowledge(user_id, max_id=int(dm_id))
     except Exception as e:
-        C.log(f"[同步诊断] 标已读失败 user={user_id} dm={dm_id}: {e!r}")
+        C.log(f"标已读失败 user={user_id} dm={dm_id}: {e!r}")
 
 
 async def _mark_topic_read(user_id, topic_id, max_topic_msg_id):
@@ -372,12 +373,10 @@ async def _mark_topic_read(user_id, topic_id, max_topic_msg_id):
     try:
         await C.user_client(ReadDiscussionRequest(
             peer=C.GROUP_ID, msg_id=int(topic_id), read_max_id=int(max_topic_msg_id)))
-        C.log(f"[同步诊断] 已读已同步 user={user_id} topic={topic_id} 到 {max_topic_msg_id} (readDiscussion)")
     except Exception as e:
-        C.log(f"[同步诊断] readDiscussion 失败 user={user_id}: {e!r},退回整群标已读")
+        C.log(f"readDiscussion 失败 user={user_id}: {e!r},退回整群标已读")
         try:
             await C.user_client.send_read_acknowledge(C.GROUP_ID, max_id=int(max_topic_msg_id))
-            C.log(f"[同步诊断] 已读已同步 user={user_id} topic={topic_id} 到 {max_topic_msg_id} (整群)")
         except Exception as e2:
             C.log(f"已读同步失败 user={user_id} topic={topic_id}: {e2!r}")
 
@@ -424,10 +423,9 @@ async def _apply_reaction(peer, msg_id, keys, side):
             await C.user_client(SendReactionRequest(peer=peer, msg_id=int(msg_id), reaction=_reactions_to_tl(keys)))
         else:
             await C.user_client(SendReactionRequest(peer=peer, msg_id=int(msg_id), reaction=None))
-        C.log(f"[同步诊断] 反应已同步 {side} msg={msg_id} -> {sorted(keys, key=lambda x: str(x))}")
     except Exception as e:
         reaction_mine[(side, int(msg_id))] = old
-        C.log(f"[同步诊断] 反应同步失败 {side} msg={msg_id}: {e!r}")
+        C.log(f"反应同步失败 {side} msg={msg_id}: {e!r}")
 
 
 def resolve_anchor(quote_dm):
@@ -454,6 +452,77 @@ def resolve_quote_dm(topic_msg_id):
     return None
 
 
+async def _delete_topic(topic_id):
+    """用 Bot API deleteForumTopic 真删话题(Telethon 无此接口,2026-12-02 实测可用)。"""
+    def _call():
+        data = urllib.parse.urlencode(
+            {"chat_id": C.GROUP_ID, "message_thread_id": int(topic_id)}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{C.bot_token}/deleteForumTopic", data=data)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        res = await asyncio.to_thread(_call)
+        ok = bool(res.get("ok"))
+        C.log(f"删除话题 topic={topic_id} ok={ok} {res.get('description', '')}")
+        return ok
+    except Exception as e:
+        C.log(f"删除话题失败 topic={topic_id}: {e!r}")
+        return False
+
+
+async def _block_cleanup(user_id):
+    """拉黑后同步清理:删话题映射并真删话题(2026-12-02)。"""
+    key = str(user_id)
+    tid = C.topics.pop(key, None)
+    C.titles.pop(key, None)
+    C.save_json(C.STATE_PATH, C.state)
+    if tid:
+        await _delete_topic(tid)
+    return tid
+
+
+async def _do_block(user_id, report=False):
+    """拉黑(或举报+拉黑)并同步删话题,确认发到 General(话题已删)。
+    举报时还会发到共享黑名单频道(合并版特有,上游没有这一步)。"""
+    key = str(user_id)
+    name = key
+    username = None
+    try:
+        entity = await C.user_client.get_entity(user_id)
+        if entity is not None:
+            name = display_name(entity)
+            username = getattr(entity, "username", None)
+    except Exception:
+        pass
+    if name == key:
+        name = (C.blocked.get(key) or {}).get("name") or key
+    C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
+    C.quarantined.pop(key, None)
+    C.save_json(C.STATE_PATH, C.state)
+    await block_user(user_id)
+    await _block_cleanup(user_id)
+    verb = "已举报并拉黑" if report else "已拉黑"
+    extra = ""
+    if report:
+        shared = await post_shared_report(user_id, name, username)
+        if shared:
+            extra = "\n已发到共享黑名单频道,别的部署也会自动拉黑这个号"
+        elif not C.shared_channel:
+            extra = "\n共享黑名单频道未配置,这次只拦了自己这边"
+        else:
+            extra = "\n共享频道发送失败,这次只拦了自己这边;请稍后重发一次 /report"
+    await C.bot_client.send_message(
+        C.GROUP_ID,
+        f"🚫 {verb} {name}(ID {user_id}),话题已删除\n"
+        "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
+        f"解除:在任意话题发 /unblock {user_id}{extra}",
+    )
+    C.log(f"{verb} user={user_id}")
+    return name
+
+
 async def block_user(user_id):
     try:
         peer = await C.user_client.get_input_entity(user_id)
@@ -477,12 +546,17 @@ def is_contact_user(user):
 
 
 async def _delete_later(client, msg_ids, delay):
-    """延迟删除群消息(/dm 命令 1 秒、提示 10 秒)。"""
+    """延迟删除群消息。指令 1 秒后删;提示留着不删(2026-12-02)。"""
     await asyncio.sleep(delay)
     try:
         await client.delete_messages(C.GROUP_ID, msg_ids)
     except Exception as e:
         C.log(f"自动删除失败 ids={msg_ids}: {e!r}")
+
+
+def _del_cmd(msg):
+    """指令消息 1 秒后自动删(2026-12-02:所有指令都自动删,机器人提示留着)。"""
+    asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
 
 
 # ---------- 自动归档(带限流) ----------
@@ -578,7 +652,10 @@ async def reconcile_topics():
             offset_id = getattr(last, "id", 0)
             offset_topic = getattr(last, "id", 0)
         added = 0
+        blocked = C.state.get("blocked", {})
         for uid, tid in found.items():
+            if uid in blocked:
+                continue  # 已拉黑的人不重建映射(2026-12-02)
             if C.topics.get(uid) != tid:
                 C.topics[uid] = tid
                 added += 1
@@ -661,11 +738,15 @@ async def ensure_topic(user):
             f"👤 {display_name(user)}\n"
             f"用户名:{uname}\n"
             f"ID:{user.id}\n"
-            f"—— 直接在这个话题里打字/发图回复,就会以本号名义发给对方 ——\n"
-            f"拉黑此人:发 /block(解除 /unblock,看名单 /blocklist) "
-            f"举报共享黑名单:发 /report"
+            f"—— 直接在这个话题里打字/发图回复,就会以本号名义发给对方 ——"
         )
-        sent = await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
+        sent = await C.bot_client.send_message(
+            C.GROUP_ID, header, reply_to=topic_id,
+            buttons=[[
+                Button.inline("🚫 拉黑", f"t:block:{user.id}".encode()),
+                Button.inline("🚫 拉黑+举报", f"t:report:{user.id}".encode()),
+            ]],
+        )
         remember_relayed(topic_id, sent.id)
         C.log(f"新建话题 user={user.id} topic={topic_id}")
         await maybe_archive(user)
@@ -932,7 +1013,6 @@ async def handle_dm_command(msg, text, from_topic_id):
             sent_note = await C.bot_client.send_message(C.GROUP_ID, t, reply_to=target)
         else:
             sent_note = await C.bot_client.send_message(C.GROUP_ID, t)
-        asyncio.create_task(_delete_later(C.bot_client, [sent_note.id], 10))
 
     rest = text[3:].strip()
     if not rest:
@@ -1577,22 +1657,7 @@ async def execute_command(cmd, arg, user_id, topic_id):
         return
     key = str(user_id)
     if cmd == "/block":
-        name = key
-        try:
-            entity = await C.user_client.get_entity(user_id)
-            if entity is not None:
-                name = display_name(entity)
-        except Exception:
-            pass
-        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        C.save_json(C.STATE_PATH, C.state)
-        await block_user(user_id)
-        await note(
-            f"🚫 已拉黑 {name}(ID {user_id})\n"
-            "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
-            "解除:在这个话题发 /unblock"
-        )
-        C.log(f"拉黑 user={user_id}")
+        await _do_block(user_id)
     elif cmd == "/unblock":
         if key in C.blocked:
             info = C.blocked.pop(key)
@@ -1606,36 +1671,7 @@ async def execute_command(cmd, arg, user_id, topic_id):
         else:
             await note("ℹ️ 这个人不在拉黑名单里")
     elif cmd == "/report":
-        # 在某个陌生人的话题里发 /report,举报这个人(拉黑 + 发共享频道)。
-        # get_entity 可能查不到(重启后实体缓存是空的),查不到也照常发共享,
-        # 名字优先用解析到的,其次用拉黑记录里存的,最后用 ID。
-        name = key
-        username = None
-        try:
-            entity = await C.user_client.get_entity(user_id)
-            if entity is not None:
-                name = display_name(entity)
-                username = getattr(entity, "username", None)
-        except Exception:
-            entity = None
-        if name == key:
-            name = (C.blocked.get(key) or {}).get("name") or key
-        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        C.quarantined.pop(key, None)
-        C.save_json(C.STATE_PATH, C.state)
-        shared = await post_shared_report(user_id, name, username)
-        if shared:
-            await note(f"🚫 已举报并拉黑 {name}(ID {user_id})\n"
-                       "已发到共享黑名单频道,别的部署也会自动拉黑这个号")
-        elif not C.shared_channel:
-            await note(f"🚫 已拉黑 {name}(ID {user_id})\n"
-                       "共享黑名单频道未配置,这次只拦了自己这边;"
-                       "配好频道后举报会自动共享")
-        else:
-            await note(f"🚫 已拉黑 {name}(ID {user_id})\n"
-                       "共享频道发送失败,这次只拦了自己这边;"
-                       "请稍后重发一次 /report")
-        C.log(f"话题举报 user={user_id} shared={shared}")
+        await _do_block(user_id, report=True)
 
 
 async def quarantine_command(topic_id, target_id, cmd):
@@ -1657,6 +1693,8 @@ async def quarantine_command(topic_id, target_id, cmd):
         C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
         C.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
+        await block_user(target_id)
+        await _block_cleanup(target_id)
         await note(f"🚫 已拉黑 {name}(ID {target_id}),之后的消息不再转发")
         C.log(f"隔离话题拉黑 user={target_id}")
     elif cmd == "/unblock":
@@ -1712,6 +1750,8 @@ async def quarantine_command(topic_id, target_id, cmd):
         C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
         info = C.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
+        await block_user(target_id)
+        await _block_cleanup(target_id)
         shared = await post_shared_report(
             target_id, name, username,
             reasons=(info or {}).get("reasons"),
@@ -1790,9 +1830,28 @@ async def on_bot_callback(event):
     except Exception:
         return
     parts = data.split(":")
-    if len(parts) != 3 or parts[0] != "q" or not parts[2].isdigit():
+    if len(parts) != 3 or parts[0] not in ("q", "t") or not parts[2].isdigit():
         return
     action, uid = parts[1], int(parts[2])
+    if parts[0] == "t":
+        # 信息卡按钮:拉黑/拉黑+举报(话题会随之删除)
+        if action not in ("block", "report"):
+            return
+        label = "已拉黑+举报" if action == "report" else "已拉黑"
+        try:
+            await _do_block(uid, report=(action == "report"))
+        except Exception as e:
+            C.log(f"信息卡按钮处理失败 action={action} user={uid}: {e!r}")
+            try:
+                await event.answer(f"处理失败:{e}")
+            except Exception:
+                pass
+            return
+        try:
+            await event.answer(label)
+        except Exception:
+            pass
+        return
     cmd = {"block": "/block", "report": "/report", "release": "/release"}.get(action)
     if not cmd:
         return
@@ -1825,15 +1884,70 @@ async def on_bot_callback(event):
 
 
 async def handle_topics_command(topic_id):
-    """/topics(2026-12-02 移植自上游):列出所有话题(名字+直达链接),人多时找话题不用翻。"""
-    if not C.topics:
+    """/topics:只列群里现有的话题(昵称+@用户名+ID+直达链接),人多时找话题不用翻。
+    已删话题的旧映射、已拉黑的人都不列(2026-12-02)。"""
+    # 群里实际存在的话题
+    existing = set()
+    try:
+        offset_date = None
+        offset_id = 0
+        offset_topic = 0
+        while True:
+            res = await C.user_client(GetForumTopicsRequest(
+                peer=C.GROUP_ID, offset_date=offset_date,
+                offset_id=offset_id, offset_topic=offset_topic, limit=100))
+            batch = getattr(res, "topics", []) or []
+            if not batch:
+                break
+            for t in batch:
+                existing.add(t.id)
+            if len(batch) < 100:
+                break
+            last = batch[-1]
+            offset_date = getattr(last, "date", None)
+            offset_id = getattr(last, "id", 0)
+            offset_topic = getattr(last, "id", 0)
+    except Exception:
+        existing = None  # 取不到时退回只按映射列
+    # 官方黑名单(有些人是直接 BlockRequest 拉黑的,state 里没记)
+    official_blocked = set()
+    try:
+        blk = await C.user_client(GetBlockedRequest(offset=0, limit=100))
+        for b in getattr(blk, "blocked", []):
+            pid = getattr(b.peer_id, "user_id", None)
+            if pid:
+                official_blocked.add(str(pid))
+    except Exception:
+        pass
+    blocked = C.state.get("blocked", {})
+    items = [
+        (uid, tid) for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1]))
+        if uid not in blocked and uid not in official_blocked
+        and (existing is None or int(tid) in existing)
+    ]
+    if not items:
         await _topic_note("还没有任何话题", topic_id)
         return
-    lines = [f"📋 共 {len(C.topics)} 个话题:"]
-    for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1])):
-        name = C.titles.get(uid) or f"用户 {uid}"
-        lines.append(f"• {name} (ID {uid}) {_topic_link(tid)}")
-    await _topic_note("\n".join(lines), topic_id)
+    lines = [f"📋 共 {len(items)} 个话题:"]
+    for uid, tid in items:
+        name = C.titles.get(uid)
+        username = None
+        try:
+            ent = await C.user_client.get_entity(int(uid))
+            disp = " ".join(
+                x for x in [getattr(ent, "first_name", None), getattr(ent, "last_name", None)] if x
+            ).strip()
+            if disp:
+                name = disp
+            username = getattr(ent, "username", None)
+        except Exception:
+            pass
+        name = name or "未知用户"
+        uname = f"@{username}" if username else "(无用户名)"
+        lines.append(f"◆ {name} {uname} (ID {uid})\n{_topic_link(tid)}")
+    sent = await _topic_note("\n\n".join(lines), topic_id)
+    # 列表 5 分钟后自动删,不占地方(2026-12-02)
+    asyncio.create_task(_delete_later(C.bot_client, [sent.id], 300))
 
 
 async def on_bot_incoming(event):
@@ -1883,15 +1997,16 @@ async def on_bot_incoming(event):
                     C.GROUP_ID, "⚠️ 主动私聊已关闭（relay.json 里把 dm_enabled 设为 true 开启）",
                     reply_to=int(topic_id) if int(topic_id) != 1 else None,
                 )
-                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
             except Exception:
                 pass
+            _del_cmd(msg)
             return
-        asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
+        _del_cmd(msg)
         await handle_dm_command(msg, text0, int(topic_id))
         return
     # /reload 命令
     if first_cmd == "/reload":
+        _del_cmd(msg)
         ok, info = await C.request_reload()
         await C.bot_client.send_message(
             C.GROUP_ID,
@@ -1901,6 +2016,7 @@ async def on_bot_incoming(event):
         return
     # /topics 命令:列出所有话题(名字+直达链接)。
     if first_cmd == "/topics":
+        _del_cmd(msg)
         await handle_topics_command(int(topic_id))
         return
     # siy 指令:在群里任何话题发 "siy 对方名字",开新话题私聊对方(不转发给任何人)。
@@ -1914,10 +2030,11 @@ async def on_bot_incoming(event):
                     C.GROUP_ID, "⚠️ siy 开话题已关闭（relay.json 里把 siy_enabled 设为 true 开启）",
                     reply_to=int(topic_id) if int(topic_id) != 1 else None,
                 )
-                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
             except Exception:
                 pass
+            _del_cmd(msg)
             return
+        _del_cmd(msg)
         if m:
             await handle_siy_command(topic_id, m.group(1))
         else:
@@ -1928,6 +2045,7 @@ async def on_bot_incoming(event):
         parts = text0.split()
         if len(parts) == 2 and parts[0].lower() in ("/block", "/unblock", "/release", "/report") \
                 and parts[1].isdigit():
+            _del_cmd(msg)
             await quarantine_command(topic_id, int(parts[1]), parts[0].lower())
             return
     user_id = None
@@ -1945,6 +2063,7 @@ async def on_bot_incoming(event):
     if isinstance(media, MessageMediaWebPage):
         media = None
     if not media and cmd in ("/block", "/unblock", "/blocklist", "/report"):
+        _del_cmd(msg)
         await execute_command(cmd, arg, user_id, int(topic_id))
         return  # 服务命令不转发给对方
     if user_id is None:
@@ -2005,21 +2124,12 @@ async def on_bot_edited(event):
     """机器人侧看到用户在话题里编辑了自己发过的消息 -> 同步编辑对方私聊里的对应消息。
     只注册在 bot 侧(userbot 侧也会收到同一条编辑,注册两边会重复执行)。"""
     msg = event.message
-    # [同步诊断]每个提前返回都记原因,定位编辑不同步时看卡在哪一步;稳定后可精简
-    _rt = getattr(msg, "reply_to", None)
-    _top = getattr(_rt, "reply_to_top_id", None) if _rt else None
-    C.log(f"[同步诊断] 收到话题编辑 chat={event.chat_id} msg={msg.id} "
-          f"reply_to={'有' if _rt else '无'} top_msg_id={_top} "
-          f"forum_topic={getattr(_rt, 'forum_topic', None)} replay={is_replay(msg)}")
     if event.chat_id != C.GROUP_ID:
-        C.log(f"[同步诊断] 话题编辑跳过:chat {event.chat_id} 不是中继群")
         return
     sender = await event.get_sender()
     if sender is None or sender.id != C.ME_ID:
-        C.log(f"[同步诊断] 话题编辑跳过:发件人不是本人 sender={getattr(sender, 'id', None)}")
         return  # 只处理用户自己的编辑(bot 自己的/别人的不动)
     if is_replay(msg):
-        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 是重放旧消息")
         return
     rt = getattr(msg, "reply_to", None)
     topic_id = getattr(rt, "reply_to_top_id", None) if rt else None
@@ -2028,19 +2138,14 @@ async def on_bot_edited(event):
         topic_id = (getattr(msg, "reply_to_msg_id", None)
                     if getattr(rt, "forum_topic", False) else None)
     if not topic_id:
-        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 取不到 topic_id")
         return
     if msg.id in C.relayed.get(str(topic_id), []):
-        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 是服务自己发的")
         return  # 服务自己发进话题的消息不参与同步
     pair = C.sync_map.get(str(msg.id))
     if not pair or pair[0] != "out":
-        C.log(f"[同步诊断] 话题编辑跳过:msg={msg.id} 无映射 pair={pair}")
         return  # 没映射(启动前发的),或对方发来的副本(不替对方改他原消息)
     user_id = _topic_user(topic_id)
     if user_id is None or pair[1] != user_id:
-        C.log(f"[同步诊断] 话题编辑跳过:topic={topic_id} 查不到用户或与映射不符 "
-              f"user_id={user_id} pair_user={pair[1]}")
         return
     dm_id = pair[2]
     try:
@@ -2069,22 +2174,15 @@ async def on_bot_edited(event):
 
 async def on_user_edited(event):
     """对方在私聊里编辑了消息 -> 同步编辑话题里的对应副本(机器人发的,用 bot 改)。"""
-    # [同步诊断]每个提前返回都记原因;稳定后可精简
-    C.log(f"[同步诊断] 收到私聊编辑 chat={event.chat_id} msg={event.message.id} "
-          f"is_private={event.is_private} replay={is_replay(event.message)}")
     if not event.is_private:
-        C.log(f"[同步诊断] 私聊编辑跳过:chat={event.chat_id} 不是私聊")
         return
     sender = await event.get_sender()
     if sender is None or getattr(sender, "bot", False):
-        C.log(f"[同步诊断] 私聊编辑跳过:发件人为空或是机器人 sender={sender}")
         return
     if is_replay(event.message):
-        C.log(f"[同步诊断] 私聊编辑跳过:msg={event.message.id} 是重放旧消息")
         return
     topic_msg_id = C.sync_rev.get(f"{sender.id}:{event.message.id}")
     if not topic_msg_id:
-        C.log(f"[同步诊断] 私聊编辑跳过:user={sender.id} dm={event.message.id} 无映射")
         return
     try:
         new_text = getattr(event.message, "text", None) or ""
@@ -2120,8 +2218,6 @@ async def on_bot_deleted(event):
     if chat_id != C.GROUP_ID:
         return
     deleted = list(getattr(event, "deleted_ids", []) or [])
-    # [同步诊断]删除事件入口日志;稳定后可删
-    C.log(f"[同步诊断] 收到删除事件 chat={chat_id} ids={deleted}")
     if not deleted:
         return
     changed = False
@@ -2166,7 +2262,6 @@ async def on_user_read(event):
         if pair[0] == "out" and pair[1] == user_id and pair[2] <= max_dm:
             max_topic = max(max_topic, int(tmid))
     if not max_topic:
-        C.log(f"[同步诊断] 对方已读跳过:user={user_id} max_dm={max_dm} 无已读映射")
         return
     await _mark_topic_read(user_id, topic_id, max_topic)
 
@@ -2197,7 +2292,6 @@ async def on_user_reaction(event):
             return  # 不在话题里(主群),没有映射
         pair = C.sync_map.get(str(msg_id))
         if not pair:
-            C.log(f"[同步诊断] 反应跳过:话题消息 {msg_id} 无映射")
             return
         user_id, dm_msg_id = int(pair[1]), int(pair[2])
         mine = reaction_mine.get(("t", msg_id), set())
@@ -2205,7 +2299,6 @@ async def on_user_reaction(event):
         target = reaction_mine.get(("d", dm_msg_id), set())
         if other == target:
             return  # 已同步,无变化(也是防回环)
-        C.log(f"[同步诊断] 收到反应 话题 msg={msg_id} agg={sorted(agg, key=lambda x: str(x))} 对方贴={sorted(other, key=lambda x: str(x))}")
         await _apply_reaction(user_id, dm_msg_id, other, "d")
         return
     # 私聊里的反应 -> 同步到话题
@@ -2219,14 +2312,12 @@ async def on_user_reaction(event):
                 topic_msg_id = int(tmid)
                 break
         if not topic_msg_id:
-            C.log(f"[同步诊断] 反应跳过:私聊消息 {msg_id} user={user_id} 无映射")
             return
         mine = reaction_mine.get(("d", msg_id), set())
         other = agg - mine  # 陌生人贴的
         target = reaction_mine.get(("t", topic_msg_id), set())
         if other == target:
             return
-        C.log(f"[同步诊断] 收到反应 私聊 user={user_id} msg={msg_id} agg={sorted(agg, key=lambda x: str(x))} 对方贴={sorted(other, key=lambda x: str(x))}")
         await _apply_reaction(C.GROUP_ID, topic_msg_id, other, "t")
         return
 
@@ -2241,8 +2332,6 @@ async def on_user_deleted(event):
     if chat_id is not None:
         return
     deleted = list(getattr(event, "deleted_ids", []) or [])
-    # [同步诊断]删除事件入口日志;稳定后可删
-    C.log(f"[同步诊断] 收到私聊删除事件 ids={deleted}")
     if not deleted:
         return
     changed = False
