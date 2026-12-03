@@ -115,13 +115,16 @@ IGNORE_IDS = DEFAULT_IGNORE | set(cfg.get("ignore_ids", []))
 # quarantine_topic_title:隔离复查话题标题,默认 "🗑 垃圾消息";
 # ad_threshold:广告判定阈值,默认 3 分;
 # dm_enabled:是否启用 /dm 主动私聊,默认开启;
-# siy_enabled:是否启用 siy 开话题(话题里 siy 名字 + 任意群回复 siy),默认开启。
+# siy_enabled:是否启用 siy 开话题(话题里 siy 名字 + 任意群回复 siy),默认开启;
+# mark_read_on_forward:转发后是否立刻把私聊标已读,默认关(不暴露已读状态);
+#   设 true 恢复旧行为(对方立刻看到双勾)。用户 2026-12-03 决定线上保持旧行为。
 SHARED_CHANNEL = cfg.get("shared_blocklist_channel") or None
 ID_SIY_ENABLED = bool(cfg.get("id_siy_enabled", False))
 QUARANTINE_TITLE = cfg.get("quarantine_topic_title") or "🗑 垃圾消息"
 AD_THRESHOLD = int(cfg.get("ad_threshold", 3) or 3)
 DM_ENABLED = bool(cfg.get("dm_enabled", True))
 SIY_ENABLED = bool(cfg.get("siy_enabled", True))
+MARK_READ_ON_FORWARD = cfg.get("mark_read_on_forward", False) is True
 
 state = load_json(STATE_PATH, {"topics": {}, "blocked": {}, "spam_seen": []})
 topics = state.setdefault("topics", {})    # str(user_id) -> topic_id
@@ -193,6 +196,7 @@ ctx = types.SimpleNamespace(
     id_siy_enabled=ID_SIY_ENABLED,
     dm_enabled=DM_ENABLED,
     siy_enabled=SIY_ENABLED,
+    mark_read_on_forward=MARK_READ_ON_FORWARD,
     quarantine_title=QUARANTINE_TITLE,
     ad_threshold=AD_THRESHOLD,
     start_ts=time.time(),

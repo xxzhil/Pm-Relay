@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 from telethon import Button, events
 from telethon.errors import FloodWaitError
+from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.functions.contacts import BlockRequest, GetBlockedRequest, SearchRequest, UnblockRequest
@@ -39,6 +40,8 @@ from telethon.tl.types import (
     BotCommand,
     BotCommandScopeDefault,
     InputFolderPeer,
+    InputNotifyPeer,
+    InputPeerNotifySettings,
     MessageActionTopicCreate,
     MessageMediaWebPage,
     PeerChannel,
@@ -575,6 +578,7 @@ def mark_archive_dirty(user_id):
 async def maybe_archive(user, verbose=True):
     """非联系人私聊归档(移到归档文件夹 folder_id=1),返回本次是否确认已归档。
     联系人(含互为联系人)不归档。失败只记日志,不影响转发。
+    归档成功后顺手永久静音(2026-12-02 移植自上游 d37b337):归档聊天不再弹通知。
     节流:EditPeerFoldersRequest 限流很严,同一用户 1 分钟内多次调用、或短时间
     内几十次调用就会触发 FloodWait(实测 3161 秒)。2026-12-02 之前是"10 分钟
     内成功过就跳过",但新消息会把已归档私聊顶回主列表,导致活跃对话里 10 分钟
@@ -594,14 +598,6 @@ async def maybe_archive(user, verbose=True):
         return False  # 有新活动但距上次调用不到 60 秒,先跳过(脏标记保留,下次活动再试)
     try:
         peer = await C.user_client.get_input_entity(user)
-        await C.user_client(
-            EditPeerFoldersRequest(folder_peers=[InputFolderPeer(peer=peer, folder_id=1)])
-        )
-        _archive_last_ok[user.id] = now
-        _archive_dirty.discard(user.id)
-        if verbose:
-            C.log(f"已自动归档非联系人私聊 user={user.id}")
-        return True
     except FloodWaitError as e:
         _archive_blocked_until = time.monotonic() + e.seconds + 60
         C.log(f"自动归档被限流, {e.seconds} 秒后恢复(期间跳过归档,不再刷日志): {e!r}")
@@ -609,6 +605,34 @@ async def maybe_archive(user, verbose=True):
     except Exception as e:
         C.log(f"自动归档失败 user={user.id}: {e!r}")
         return False
+    try:
+        await C.user_client(
+            EditPeerFoldersRequest(folder_peers=[InputFolderPeer(peer=peer, folder_id=1)])
+        )
+        _archive_last_ok[user.id] = now
+        _archive_dirty.discard(user.id)
+        if verbose:
+            C.log(f"已自动归档非联系人私聊 user={user.id}")
+    except FloodWaitError as e:
+        _archive_blocked_until = time.monotonic() + e.seconds + 60
+        C.log(f"自动归档被限流, {e.seconds} 秒后恢复(期间跳过归档,不再刷日志): {e!r}")
+        return False
+    except Exception as e:
+        C.log(f"自动归档失败 user={user.id}: {e!r}")
+        return False
+    # 归档后顺手静音(2026-12-02 移植自上游 d37b337):归档聊天不再弹通知
+    try:
+        await C.user_client(
+            UpdateNotifySettingsRequest(
+                peer=InputNotifyPeer(peer=peer),
+                settings=InputPeerNotifySettings(mute_until=2**31 - 1),
+            )
+        )
+        if verbose:
+            C.log(f"已静音归档私聊 user={user.id}")
+    except Exception as e:
+        C.log(f"静音失败 user={user.id}: {e!r}")
+    return True
 
 
 async def sweep_archives():
@@ -936,8 +960,10 @@ async def post_inbound(sender, msg, topic_id):
         _cap(C.fwd_map)
         # 记映射:对方私聊原消息 <-> 话题里的副本,编辑/删除同步靠它
         _remember_sync_pair(sent.id, sender.id, msg.id, "in")
-        # 对方消息已进话题,标为已读:对方那边勾变双勾
-        await _mark_dm_read(sender.id, msg.id)
+        # 对方消息已进话题,按 mark_read_on_forward 开关决定是否标为已读
+        # (默认关:不暴露已读状态;设 true 恢复旧行为,对方那边勾变双勾)
+        if getattr(C, "mark_read_on_forward", False):
+            await _mark_dm_read(sender.id, msg.id)
         C.save_json(C.STATE_PATH, C.state)
     C.dedup_log(f"转发私聊 user={sender.id} -> topic={topic_id} msg={msg.id}")
     C.log(f"已发话题 user={sender.id} topic={topic_id} msg={msg.id}")

@@ -13,5 +13,6 @@
   "ad_threshold": 3,
   "dm_enabled": true,
   "siy_enabled": true,
+  "mark_read_on_forward": false,
   "id_siy_enabled": false
 }
