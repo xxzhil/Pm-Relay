@@ -668,7 +668,10 @@ async def maybe_archive(user, verbose=True):
 
 async def sweep_archives():
     """启动巡检:把已有话题的陌生人私聊逐个确认归档状态。
-    服务重启期间被顶回主列表的私聊,靠这一遍补齐,不必等对方下条消息。"""
+    服务重启期间被顶回主列表的私聊,靠这一遍补齐,不必等对方下条消息。
+    每次成功归档后停 3 秒(2026-12-03):EditPeerFoldersRequest 限流很严,
+    启动时几十个归档请求一下子打出去会触发 FloodWait(实测 3770 秒),
+    之后一小时内全部归档都被禁,陌生人私聊就"经常不自动归档"。"""
     n = 0
     for key in list(C.topics.keys()):
         try:
@@ -677,6 +680,7 @@ async def sweep_archives():
             continue
         if entity is not None and await maybe_archive(entity, verbose=False):
             n += 1
+            await asyncio.sleep(3)
     C.log(f"启动归档巡检完成: 已确认归档 {n} 个陌生人私聊")
 
 
