@@ -2085,10 +2085,11 @@ async def on_bot_incoming(event):
     # 隔离复查话题里的带 ID 命令:/block <id> /unblock <id> /release <id> /report <id>
     if topic_id == C.state.get("spam_topic"):
         parts = text0.split()
-        if len(parts) == 2 and parts[0].lower() in ("/block", "/unblock", "/release", "/report") \
+        qcmd = parts[0].split("@")[0].lower() if parts else ""
+        if len(parts) == 2 and qcmd in ("/block", "/unblock", "/release", "/report") \
                 and parts[1].isdigit():
             _del_cmd(msg)
-            await quarantine_command(topic_id, int(parts[1]), parts[0].lower())
+            await quarantine_command(topic_id, int(parts[1]), qcmd)
             return
     user_id = None
     for uid, tid in C.topics.items():
