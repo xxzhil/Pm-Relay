@@ -16,6 +16,7 @@ import json
 import random
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -456,34 +457,53 @@ def resolve_quote_dm(topic_msg_id):
 
 
 async def _delete_topic(topic_id):
-    """用 Bot API deleteForumTopic 真删话题(Telethon 无此接口,2026-12-02 实测可用)。"""
+    """用 Bot API deleteForumTopic 真删话题(Telethon 无此接口,2026-12-02 实测可用)。
+    成功返回 None,失败返回 Telegram 的错误描述(2026-12-03:以前只返回 False,
+    调用方不知道原因,还照发"话题已删除"的假确认)。"""
     def _call():
         data = urllib.parse.urlencode(
             {"chat_id": C.GROUP_ID, "message_thread_id": int(topic_id)}).encode()
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{C.bot_token}/deleteForumTopic", data=data)
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return json.loads(r.read().decode())
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            # HTTPError 的 body 里有 Telegram 返回的真正错误原因
+            # (如 "Bad Request: not enough rights to manage topics"),
+            # 直接抛 HTTPError 只会看到一句 400,查不出原因(2026-12-03 删话题失败的教训)。
+            try:
+                out = json.loads(e.read().decode("utf-8"))
+                desc = out.get("description") or f"HTTP {e.code}"
+            except Exception:
+                desc = f"HTTP {e.code}"
+            raise RuntimeError(f"Bot API deleteForumTopic 失败: {desc}")
 
     try:
         res = await asyncio.to_thread(_call)
-        ok = bool(res.get("ok"))
-        C.log(f"删除话题 topic={topic_id} ok={ok} {res.get('description', '')}")
-        return ok
+        if bool(res.get("ok")):
+            C.log(f"删除话题 topic={topic_id} ok=True")
+            return None
+        err = res.get("description") or "未知错误"
+        C.log(f"删除话题失败 topic={topic_id}: {err}")
+        return err
     except Exception as e:
-        C.log(f"删除话题失败 topic={topic_id}: {e!r}")
-        return False
+        err = str(e)
+        C.log(f"删除话题失败 topic={topic_id}: {err}")
+        return err
 
 
 async def _block_cleanup(user_id):
-    """拉黑后同步清理:删话题映射并真删话题(2026-12-02)。"""
+    """拉黑后同步清理:删话题映射并真删话题(2026-12-02)。
+    返回 (话题 id, 删话题失败原因):删成功或无话题时原因是 None。"""
     key = str(user_id)
     tid = C.topics.pop(key, None)
     C.titles.pop(key, None)
     C.save_json(C.STATE_PATH, C.state)
+    del_err = None
     if tid:
-        await _delete_topic(tid)
-    return tid
+        del_err = await _delete_topic(tid)
+    return tid, del_err
 
 
 async def _do_block(user_id, report=False):
@@ -505,8 +525,19 @@ async def _do_block(user_id, report=False):
     C.quarantined.pop(key, None)
     C.save_json(C.STATE_PATH, C.state)
     await block_user(user_id)
-    await _block_cleanup(user_id)
+    _tid, del_err = await _block_cleanup(user_id)
     verb = "已举报并拉黑" if report else "已拉黑"
+    # 删话题失败时不再谎称"话题已删除"(2026-12-03 教训:bot 缺"管理话题"权限,
+    # 确认写已删除但话题还在);如实说明原因并给修复提示。
+    if del_err is None:
+        topic_line = "话题已删除"
+    else:
+        hint = ""
+        low = del_err.lower()
+        if "manage topics" in low or "not enough rights" in low:
+            bot_name = getattr(C, "BOT_USERNAME", None) or "sixian_relay_bot"
+            hint = f"\n请在群设置里给 @{bot_name} 开启「管理话题」权限,之后再拉黑会自动删话题。"
+        topic_line = f"话题未能自动删除(删话题失败:{del_err}){hint}"
     extra = ""
     if report:
         shared = await post_shared_report(user_id, name, username)
@@ -518,7 +549,7 @@ async def _do_block(user_id, report=False):
             extra = "\n共享频道发送失败,这次只拦了自己这边;请稍后重发一次 /report"
     await C.bot_client.send_message(
         C.GROUP_ID,
-        f"🚫 {verb} {name}(ID {user_id}),话题已删除\n"
+        f"🚫 {verb} {name}(ID {user_id}),{topic_line}\n"
         "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
         f"解除:在任意话题发 /unblock {user_id}{extra}",
     )
