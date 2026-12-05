@@ -597,12 +597,43 @@ ARCHIVE_MIN_INTERVAL = 60  # 同一用户两次归档调用最短间隔(秒)
 _archive_blocked_until = 0.0  # FloodWait 解禁时间戳(单调时间);在此之前跳过所有归档调用
 _archive_last_ok = {}  # user_id -> 上次归档成功的时间戳(单调时间)
 _archive_dirty = set()  # user_id: 上次归档成功后又有新活动(对方发来或本号发出),需重新归档
+_archive_resweep_scheduled = False  # 是否已有补扫后台任务在等限流解禁(防重复挂)
+_sweep_running = False  # 归档巡检是否正在跑(防启动巡检和补扫并发)
 
 
 def mark_archive_dirty(user_id):
     """标记该用户的私聊在上次归档后又有活动(已被顶回主列表),下次
     maybe_archive 不再按"已归档"跳过。"""
     _archive_dirty.add(user_id)
+
+
+def _schedule_archive_resweep():
+    """撞限流后挂一个补扫后台任务:解禁后自动再跑一遍巡检。
+    已挂一个就不再挂;任务跑完(或跳过)清标志。只在 maybe_archive 撞
+    FloodWaitError 时调用,平时不产生后台任务。"""
+    global _archive_resweep_scheduled
+    if _archive_resweep_scheduled:
+        return
+    _archive_resweep_scheduled = True
+    asyncio.create_task(_archive_resweep_after_wait())
+
+
+async def _archive_resweep_after_wait():
+    """补扫后台任务:睡到限流解禁时间,跑一遍文件夹感知的巡检。
+    巡检正在跑就跳过;失败只记日志,不影响中继。"""
+    global _archive_resweep_scheduled
+    try:
+        delay = _archive_blocked_until - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if _sweep_running:
+            C.log("补扫跳过:已有归档巡检在跑")
+            return
+        await sweep_archives()
+    except Exception as e:
+        C.log(f"补扫归档异常(忽略,不影响中继): {e!r}")
+    finally:
+        _archive_resweep_scheduled = False
 
 
 async def maybe_archive(user, verbose=True):
@@ -614,7 +645,9 @@ async def maybe_archive(user, verbose=True):
     内成功过就跳过",但新消息会把已归档私聊顶回主列表,导致活跃对话里 10 分钟
     都归不回去(2026-12-02 宋城 8244601956 实例)。现在改脏标记:有新活动就标
     记,只有"最近归档过且之后无活动"才跳过;真正调接口时同一用户至少间隔 60 秒。
-    撞上 FloodWait 后记下解禁时间,窗口内不再调用,只记一次,不刷屏。"""
+    撞上 FloodWait 后记下解禁时间,窗口内不再调用,只记一次,不刷屏。
+    2026-12-05 补扫:撞限流时挂一个后台任务,解禁后自动再跑一遍巡检
+    (见 _schedule_archive_resweep),不再靠下条消息或下次重启才补归档。"""
     global _archive_blocked_until
     if is_contact_user(user):
         return False
@@ -631,6 +664,7 @@ async def maybe_archive(user, verbose=True):
     except FloodWaitError as e:
         _archive_blocked_until = time.monotonic() + e.seconds + 60
         C.log(f"自动归档被限流, {e.seconds} 秒后恢复(期间跳过归档,不再刷日志): {e!r}")
+        _schedule_archive_resweep()
         return False
     except Exception as e:
         C.log(f"自动归档失败 user={user.id}: {e!r}")
@@ -646,6 +680,7 @@ async def maybe_archive(user, verbose=True):
     except FloodWaitError as e:
         _archive_blocked_until = time.monotonic() + e.seconds + 60
         C.log(f"自动归档被限流, {e.seconds} 秒后恢复(期间跳过归档,不再刷日志): {e!r}")
+        _schedule_archive_resweep()
         return False
     except Exception as e:
         C.log(f"自动归档失败 user={user.id}: {e!r}")
@@ -665,22 +700,60 @@ async def maybe_archive(user, verbose=True):
     return True
 
 
+async def _dialog_folder_map():
+    """一次拉全部对话,建 user_id -> folder_id 映射(folder_id=1 已归档,
+    None/0 在主列表)。供巡检先查文件夹状态,只对真正在主列表的私聊调
+    归档接口。拉取失败返回 None,巡检退回逐个确认(旧行为)。"""
+    folders = {}
+    try:
+        async for d in C.user_client.iter_dialogs():
+            ent = getattr(d, "entity", None)
+            if ent is None or not isinstance(ent, User):
+                continue
+            raw = getattr(d, "dialog", None)
+            folders[ent.id] = getattr(raw, "folder_id", None) if raw is not None else None
+    except Exception as e:
+        C.log(f"拉对话列表失败,巡检退回逐个确认: {e!r}")
+        return None
+    return folders
+
+
 async def sweep_archives():
     """启动巡检:把已有话题的陌生人私聊逐个确认归档状态。
     服务重启期间被顶回主列表的私聊,靠这一遍补齐,不必等对方下条消息。
     每次成功归档后停 3 秒(2026-12-03):EditPeerFoldersRequest 限流很严,
     启动时几十个归档请求一下子打出去会触发 FloodWait(实测 3770 秒),
-    之后一小时内全部归档都被禁,陌生人私聊就"经常不自动归档"。"""
-    n = 0
-    for key in list(C.topics.keys()):
-        try:
-            entity = await C.user_client.get_entity(int(key))
-        except Exception:
-            continue
-        if entity is not None and await maybe_archive(entity, verbose=False):
-            n += 1
-            await asyncio.sleep(3)
-    C.log(f"启动归档巡检完成: 已确认归档 {n} 个陌生人私聊")
+    之后一小时内全部归档都被禁,陌生人私聊就"经常不自动归档"。
+    2026-12-05 改文件夹感知:先一次拉对话列表,只对真正在主列表的私聊调
+    接口,已归档的不调接口直接记为已确认;映射里找不到对话的跳过(没有对话
+    就没什么可归档)。限流后补扫也走这里(见 _archive_resweep_after_wait)。
+    巡检正在跑时直接跳过,防启动巡检和补扫并发。"""
+    global _sweep_running
+    if _sweep_running:
+        C.log("归档巡检跳过:已有巡检在跑")
+        return
+    _sweep_running = True
+    try:
+        folders = await _dialog_folder_map()
+        n = 0
+        for key in list(C.topics.keys()):
+            uid = int(key)
+            if folders is not None:
+                if uid not in folders:
+                    continue  # 没有对话就没什么可归档
+                if folders[uid] == 1:
+                    n += 1  # 已在归档文件夹,直接记为已确认,不调接口
+                    continue
+            try:
+                entity = await C.user_client.get_entity(uid)
+            except Exception:
+                continue
+            if entity is not None and await maybe_archive(entity, verbose=False):
+                n += 1
+                await asyncio.sleep(3)
+        C.log(f"启动归档巡检完成: 已确认归档 {n} 个陌生人私聊")
+    finally:
+        _sweep_running = False
 
 
 async def _topic_alive(topic_id):
