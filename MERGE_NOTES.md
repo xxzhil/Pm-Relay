@@ -206,3 +206,14 @@
   - 出站方向：`on_outgoing`（话题里回复 -> 发给对方）之前从不带引用，现查映射后传 `reply_to`，对方私聊里也有引用框了；实体/引用失败时逐级退回（先去实体、再去引用），保证消息本身一定发出去。
   - 查不到映射时一律退回现状（不带引用复制/发送，不报错）。只有本次部署后发出的消息才有映射，部署前发的消息被引用时仍无引用框——与编辑/删除同步同一限制。
 - **测试**：新增 `test-quote-keep-2026-12-04.py`（34 组全过：两方向解析命中/落空、6/5/3 段口令兼容、带引用复制失败重试、on_incoming 两路口令段数与回退重发、on_outgoing 四场景、合并版 resolve_anchor/resolve_quote_dm 双向覆盖）；其余 13 个回归测试文件全过。另顺手修了一个既有问题：`test-upstream-sync-live.py` 与 `test-upstream-sync-merged.py` 的 `fake_delete_topic` 桩返回 `True`，而 2026-12-03 改版后 `_do_block` 对 `del_err` 调 `.lower()`（契约是成功返回 None、失败返回错误字符串），两文件都在第 9 组崩；已把桩改成返回 None，与契约一致。测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。
+
+## 十八、2026-12-05 补充：/block 并入 /report——指令简化
+
+- **背景**：`/report` 现在 = `/block`（Telegram 真拉黑 + 本地记名单 + 删话题）+ 发到共享黑名单频道，两者完全重叠，菜单和按钮都是同一功能的两个入口。用户 2026-12-05 17:47 提出简化，17:50 确认方案。线上单文件版 `relay.py` 与合并版 `relay_logic.py` 同步改，`relay3.py` 只是入口、没有重复的菜单/处理逻辑，不用改。
+- **改动**：
+  1. **命令菜单**：`setMyCommands` 删掉 `{"command": "block", "description": "拉黑当前话题的对方"}`。线上版 7 个命令 → 6 个（dm/unblock/blocklist/report/release/topics），合并版 8 个 → 7 个（多一个合并版独有的 reload）。
+  2. **`/block` 改成 `/report` 的隐藏别名**：话题内命令处理（线上 `topic_command`、合并版 `execute_command`）里 `/block` 与 `/report` 都走 `_do_block(report=True)`；隔离复查话题命令处理（线上 `quarantine_command`、合并版同名）里 `/block` 先归一化成 `/report` 再走举报分支，旧的“只拉黑不举报”分支已删。分发元组（`("/block", "/unblock", "/release", "/report")` 等）保留 `"/block"`——打 `/block` 靠它路由到别名处理。效果：打 `/block` 照样能用，行为与 `/report` 完全一致（拉黑 + 删话题 + 发共享频道）。
+  3. **按钮**：删掉普通话题信息卡和隔离复查说明里的“🚫 拉黑”按钮，只留“🚫 拉黑+举报”和隔离话题的“✅ 放行”。旧消息上残留的拉黑按钮点到时不报错：`t:block` / `q:block` 的回调处理保留，行为改成与 report 相同（回执和说明都写“已拉黑+举报”）。
+  4. **文案**：隔离话题介绍文案、按钮下“命令也还能用”那句、文件头注释里提 `/block` 的地方都去掉；`/unblock`、`/blocklist`、`/release`、`/topics`、`/dm` 的文案不动；`_do_block` 确认文案里“解除：在任意话题发 `/unblock` …”那句不动。
+- **代价（用户已知并接受）**：以后每次拉黑都会发到共享黑名单频道，没有“只拦自己、不共享”的选项了。如以后想恢复，需把别名位置的 `report=True` 改回 `report=False` 并恢复菜单/按钮（别名位置代码里有 `2026-12-05 简化` 标注）。
+- **测试**：`test-upstream-sync-live.py`（37 组）与 `test-upstream-sync-merged.py`（40 组）按新行为更新后全过：菜单命令数 6/7 且无 block；隔离说明和新话题信息卡只剩两个/一个按钮；旧 `q:block`/`t:block` 按举报处理（回执“已拉黑+举报”）；话题内 `/block` 断言拉黑 + 删话题 + 发共享频道。其余 14 个回归测试文件全过（archive-dirty 两版各 8/8、archive-sweep-pacing 6、delete-topic-honest 24、edit-delete 两版 19/20、id-siy 22、quote-keep 34、reaction 两版 11/13、read-sync 两版 9/12、report-at-suffix 15、report-shared 27、upstream-sync-2026-12-03 24），总计 329 组、0 失败。测试文件都在 `~/workspace/mibot-ids-build/`，不在仓库里。

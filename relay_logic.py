@@ -63,7 +63,6 @@ C = None  # 核心注入的上下文(register 时赋值)
 # 聊天框打 / 弹出命令列表点选,兼容带 @机器人名 的命令写法。
 BOT_COMMANDS = [
     ("dm", "主动私聊陌生人:/dm @用户名 [消息]"),
-    ("block", "拉黑当前话题的对方"),
     ("unblock", "解除拉黑:/unblock [ID]"),
     ("blocklist", "查看拉黑名单"),
     ("report", "举报并拉黑当前话题的对方"),
@@ -104,7 +103,7 @@ def register(ctx):
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
-    # 隔离复查按钮(2026-12-02 移植自上游):点拉黑/拉黑+举报/放行直接处理,不用记命令。
+    # 隔离复查按钮(2026-12-02 移植自上游):点拉黑+举报/放行直接处理,不用记命令。
     ctx.bot_client.add_event_handler(on_bot_callback, events.CallbackQuery)
     # 编辑/删除同步(2026-12-01):群编辑/群删除只注册在 bot 侧,
     # 私聊编辑/删除只注册在 userbot 侧——两边都会收到同一条更新,注册两边会重复执行。
@@ -816,7 +815,6 @@ async def ensure_topic(user):
         sent = await C.bot_client.send_message(
             C.GROUP_ID, header, reply_to=topic_id,
             buttons=[[
-                Button.inline("🚫 拉黑", f"t:block:{user.id}".encode()),
                 Button.inline("🚫 拉黑+举报", f"t:report:{user.id}".encode()),
             ]],
         )
@@ -840,7 +838,7 @@ async def ensure_spam_topic():
         header = (
             f"{_quarantine_title()}\n"
             "命中广告打分阈值的私聊会被转到这里,不单独建话题,等你复查。\n"
-            "确认是广告:发 /block <ID> 拉黑,或 /report <ID> 举报到共享黑名单;\n"
+            "确认是广告:发 /report <ID> 举报并拉黑(会发到共享黑名单);\n"
             "误杀:发 /release <ID> 放行,对方的消息会恢复正常中继。"
         )
         await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
@@ -881,7 +879,7 @@ async def _forward_spam(sender, message_id, topic_id):
 
 
 async def quarantine_message(sender, message, score, reasons):
-    """把疑似广告进隔离复查话题,并记入 state['quarantined'],附 /block /report /release。
+    """把疑似广告进隔离复查话题,并记入 state['quarantined'],附 /report /release。
     失败(比如话题创建失败)时返回 False,调用方应把消息按正常流程转发。"""
     key = str(sender.id)
     q = C.quarantined.get(key) or {"name": display_name(sender), "at": time.strftime("%Y-%m-%d %H:%M"), "count": 0}
@@ -896,13 +894,12 @@ async def quarantine_message(sender, message, score, reasons):
         f"🚫 疑似广告(评分 {score})\n"
         f"👤 {display_name(sender)} {uname} (ID {sender.id})\n"
         f"原因:{'、'.join(reasons) if reasons else '纯表情拼字'}\n"
-        "点下面的按钮处理(命令也还能用:/block /report /release <ID>)"
+        "点下面的按钮处理(命令也还能用:/report /release <ID>)"
     )
     try:
         sent = await C.bot_client.send_message(
             C.GROUP_ID, header, reply_to=topic_id,
             buttons=[[
-                Button.inline("🚫 拉黑", f"q:block:{sender.id}".encode()),
                 Button.inline("🚫 拉黑+举报", f"q:report:{sender.id}".encode()),
                 Button.inline("✅ 放行", f"q:release:{sender.id}".encode()),
             ]],
@@ -1695,7 +1692,7 @@ async def shared_blocklist_loop():
 
 # ---------- 话题命令 ----------
 async def execute_command(cmd, arg, user_id, topic_id):
-    """在话题里执行的服务命令:/block /unblock [/unblock <ID>] /blocklist /report
+    """在话题里执行的服务命令:/report(/block 是其隐藏别名) /unblock [/unblock <ID>] /blocklist
     (命令本身不会发给对方)。/blocklist 和 /unblock <ID> 在任意话题都能用。"""
 
     async def note(text):
@@ -1731,8 +1728,10 @@ async def execute_command(cmd, arg, user_id, topic_id):
         await note("⚠️ 请在某个陌生人的话题里发这个命令")
         return
     key = str(user_id)
-    if cmd == "/block":
-        await _do_block(user_id)
+    if cmd in ("/block", "/report"):
+        # /block 是 /report 的隐藏别名(2026-12-05 简化):行为与举报完全一致,
+        # 拉黑 + 删话题 + 发共享黑名单频道。
+        await _do_block(user_id, report=True)
     elif cmd == "/unblock":
         if key in C.blocked:
             info = C.blocked.pop(key)
@@ -1745,34 +1744,21 @@ async def execute_command(cmd, arg, user_id, topic_id):
             C.log(f"解除拉黑 user={user_id}")
         else:
             await note("ℹ️ 这个人不在拉黑名单里")
-    elif cmd == "/report":
-        await _do_block(user_id, report=True)
 
 
 async def quarantine_command(topic_id, target_id, cmd):
-    """在隔离复查话题里对某个被隔离的人执行命令:/block <id> /unblock <id> /release <id> /report <id>"""
+    """在隔离复查话题里对某个被隔离的人执行命令:/report <id> /unblock <id> /release <id>
+    (/block 是 /report 的隐藏别名,行为与举报完全一致)"""
 
     async def note(msg):
         sent = await C.bot_client.send_message(C.GROUP_ID, msg, reply_to=topic_id)
         remember_relayed(topic_id, sent.id)
 
-    key = str(target_id)
     if cmd == "/block":
-        name = key
-        try:
-            entity = await C.user_client.get_entity(target_id)
-            if entity is not None:
-                name = display_name(entity)
-        except Exception:
-            pass
-        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        C.quarantined.pop(key, None)
-        C.save_json(C.STATE_PATH, C.state)
-        await block_user(target_id)
-        await _block_cleanup(target_id)
-        await note(f"🚫 已拉黑 {name}(ID {target_id}),之后的消息不再转发")
-        C.log(f"隔离话题拉黑 user={target_id}")
-    elif cmd == "/unblock":
+        # /block 是 /report 的隐藏别名(2026-12-05 简化),下面走举报分支。
+        cmd = "/report"
+    key = str(target_id)
+    if cmd == "/unblock":
         if key in C.blocked:
             info = C.blocked.pop(key)
             C.save_json(C.STATE_PATH, C.state)
@@ -1895,7 +1881,8 @@ async def on_user_incoming(event):
 
 
 async def on_bot_callback(event):
-    """隔离复查按钮(2026-12-02 移植自上游):点拉黑/拉黑+举报/放行直接处理,不用记命令。"""
+    """隔离复查按钮(2026-12-02 移植自上游):点拉黑+举报/放行直接处理,不用记命令。
+    旧消息上残留的拉黑按钮(t:block/q:block)仍能点,按举报处理。"""
     if event.sender_id != C.ME_ID:
         try:
             await event.answer("只有主人能点这个")
@@ -1911,12 +1898,12 @@ async def on_bot_callback(event):
         return
     action, uid = parts[1], int(parts[2])
     if parts[0] == "t":
-        # 信息卡按钮:拉黑/拉黑+举报(话题会随之删除)
+        # 信息卡按钮:拉黑+举报(话题会随之删除);旧的拉黑按钮按举报处理。
         if action not in ("block", "report"):
             return
-        label = "已拉黑+举报" if action == "report" else "已拉黑"
+        label = "已拉黑+举报"
         try:
-            await _do_block(uid, report=(action == "report"))
+            await _do_block(uid, report=True)
         except Exception as e:
             C.log(f"信息卡按钮处理失败 action={action} user={uid}: {e!r}")
             try:
@@ -1929,10 +1916,11 @@ async def on_bot_callback(event):
         except Exception:
             pass
         return
-    cmd = {"block": "/block", "report": "/report", "release": "/release"}.get(action)
+    # 旧的拉黑按钮(q:block)按举报处理,与 /report 完全一致。
+    cmd = {"block": "/report", "report": "/report", "release": "/release"}.get(action)
     if not cmd:
         return
-    label = {"block": "已拉黑", "report": "已拉黑+举报", "release": "已放行"}[action]
+    label = {"block": "已拉黑+举报", "report": "已拉黑+举报", "release": "已放行"}[action]
     topic_id = C.state.get("spam_topic")
     try:
         await quarantine_command(topic_id, uid, cmd)
@@ -2117,7 +2105,8 @@ async def on_bot_incoming(event):
         else:
             await handle_siy_command(topic_id, "")
         return
-    # 隔离复查话题里的带 ID 命令:/block <id> /unblock <id> /release <id> /report <id>
+    # 隔离复查话题里的带 ID 命令:/report <id> /unblock <id> /release <id>
+    # (/block 仍可打,是 /report 的隐藏别名,分发里保留)
     if topic_id == C.state.get("spam_topic"):
         parts = text0.split()
         qcmd = parts[0].split("@")[0].lower() if parts else ""
