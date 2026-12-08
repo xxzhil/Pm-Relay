@@ -88,6 +88,9 @@ async def _set_bot_commands():
 def register(ctx):
     global C
     C = ctx
+    # 人机验证待验证表挂在 ctx 上,热重载不丢;放最前面,handler 注册完立刻就能用。
+    if not hasattr(C, "pending_verify"):
+        C.pending_verify = {}
     # 编辑/删除同步映射:热重载后模块是新的,内存索引从 state 重建。
     if not hasattr(C, "sync_map"):
         C.sync_map = C.state.setdefault("sync_map", {})
@@ -102,6 +105,8 @@ def register(ctx):
     reaction_mine.clear()
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
+    # 陌生人人机验证按钮(2026-12-08):按钮是号端发给陌生人的,回调到号端。
+    ctx.user_client.add_event_handler(on_user_callback, events.CallbackQuery)
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
     # 隔离复查按钮(2026-12-02 移植自上游):点拉黑+举报/放行直接处理,不用记命令。
     ctx.bot_client.add_event_handler(on_bot_callback, events.CallbackQuery)
@@ -121,6 +126,11 @@ def register(ctx):
     if old_task is not None:
         old_task.cancel()
     ctx._update_task = asyncio.create_task(_update_loop())
+    # 验证过期清理只留一个在跑(热重载时取消旧的)。
+    old_verify = getattr(ctx, "_verify_sweep_task", None)
+    if old_verify is not None:
+        old_verify.cancel()
+    ctx._verify_sweep_task = asyncio.create_task(_verify_sweeper())
     asyncio.create_task(_set_bot_commands())
     old_shared = getattr(ctx, "_shared_blocklist_task", None)
     if old_shared is not None:
@@ -133,6 +143,7 @@ def register(ctx):
     return [
         (ctx.user_client, on_user_incoming),
         (ctx.user_client, on_user_outgoing),
+        (ctx.user_client, on_user_callback),
         (ctx.bot_client, on_bot_incoming),
         (ctx.bot_client, on_bot_callback),
         (ctx.bot_client, on_bot_edited),
@@ -1906,6 +1917,157 @@ async def quarantine_command(topic_id, target_id, cmd):
 
 
 # ---------- 事件处理 ----------
+# ---------- 陌生人人机验证(2026-12-08) ----------
+# 新陌生人第一次私聊,先不建话题、不转发,号端发一条带按钮的验证消息。
+# 点按钮通过后才建话题、把暂存的消息转发进话题,之后该人免验证。
+# 已有话题 / 联系人 / 已验证 / 本号主动私聊过的人不验证。
+# verify_timeout(默认 600 秒)内不点按钮,暂存的消息直接丢掉,不转发给主人。
+# 待验证存在 C.pending_verify(内存,重启/热重载不丢,因为挂在 ctx 上)。
+
+def _verify_needed(sender, key):
+    """是否需要对这个人做人机验证(仅验证分支调用,模式已在 on_user_incoming 里分过)。"""
+    if is_contact_user(sender):
+        return False
+    if key in C.topics:
+        return False
+    if key in C.verified:
+        return False
+    if key in C.initiated:
+        return False
+    return True
+
+
+def _verify_timeout_mins():
+    try:
+        return max(1, int(getattr(C, "verify_timeout", 600) or 600) // 60)
+    except Exception:
+        return 10
+
+
+async def start_verification(sender, msg):
+    """开始验证:暂存消息,发验证提示(只发一次),归档私聊不让主人看到原消息。
+    返回 True 表示已接管(调用方直接 return);False 表示验证消息发不出去,调用方按正常流程转发,不丢消息。"""
+    key = str(sender.id)
+    pending = C.pending_verify.get(key)
+    if pending is None:
+        pending = {"msgs": [], "at": time.time(), "verify_msg_id": None}
+        C.pending_verify[key] = pending
+        mins = _verify_timeout_mins()
+        text = (
+            "你好，我是六弦的私聊助手。\n"
+            "陌生人私聊需要先验证你是真人，点一下下面的按钮就能继续。\n"
+            f"{mins} 分钟内不验证，这条消息会被直接丢掉。"
+        )
+        try:
+            sent = await C.user_client.send_message(
+                sender.id,
+                text,
+                buttons=[[Button.inline("✅ 我是真人，点击验证", f"v:{sender.id}".encode())]],
+            )
+            pending["verify_msg_id"] = sent.id
+        except Exception as e:
+            C.log(f"验证消息发送失败 user={sender.id}: {e!r}")
+            del C.pending_verify[key]
+            return False
+        C.log(f"陌生人验证开始 user={sender.id}")
+    pending["msgs"].append(msg)
+    try:
+        await maybe_archive(sender, verbose=False)
+    except Exception:
+        pass
+    return True
+
+
+async def on_user_callback(event):
+    """号端收到的按钮回调:只处理陌生人人机验证按钮(v:<user_id>)。
+    按钮是号端发给陌生人的,点按钮的是陌生人本人,不是主人。"""
+    try:
+        data = (event.data or b"").decode()
+    except Exception:
+        return
+    if not data.startswith("v:"):
+        return
+    parts = data.split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        return
+    uid = int(parts[1])
+    if event.sender_id != uid:
+        try:
+            await event.answer("这不是你的验证")
+        except Exception:
+            pass
+        return
+    key = str(uid)
+    pending = C.pending_verify.get(key)
+    # 标记已验证(即使 pending 已过期/丢失,点了按钮也算人,下次消息直接过)。
+    C.verified[key] = {"at": time.time()}
+    C.save_json(C.STATE_PATH, C.state)
+    try:
+        await event.answer("✅ 验证通过")
+    except Exception:
+        pass
+    if pending is None:
+        return
+    # 去掉按钮,改成通过提示。
+    try:
+        await C.user_client.edit_message(
+            uid, pending.get("verify_msg_id"),
+            text="✅ 验证通过，你的消息已转发。",
+            buttons=None,
+        )
+    except Exception:
+        pass
+    del C.pending_verify[key]
+    # 建话题,把暂存的消息按顺序转发进去。
+    try:
+        sender = await C.user_client.get_entity(uid)
+    except Exception:
+        sender = None
+    if sender is None:
+        return
+    try:
+        topic_id = await ensure_topic(sender)
+        await maybe_rename_topic(sender, topic_id)
+        for m in pending.get("msgs", []):
+            try:
+                await post_inbound(sender, m, topic_id)
+            except Exception as e:
+                C.log(f"验证通过后转发暂存消息失败 user={uid}: {e!r}")
+        await maybe_archive(sender, verbose=False)
+        C.log(f"陌生人验证通过 user={uid} topic={topic_id} 转发 {len(pending.get('msgs', []))} 条")
+    except Exception as e:
+        C.log(f"验证通过后建话题失败 user={uid}: {e!r}")
+
+
+async def _verify_sweeper():
+    """定期清理过期未验证的暂存(默认 10 分钟),消息直接丢掉,不转发给主人。"""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            timeout = int(getattr(C, "verify_timeout", 600) or 600)
+            now = time.time()
+            expired = [
+                k for k, v in list(C.pending_verify.items())
+                if now - float(v.get("at", 0)) > timeout
+            ]
+            for key in expired:
+                pending = C.pending_verify.pop(key, None)
+                if pending is None:
+                    continue
+                mins = _verify_timeout_mins()
+                try:
+                    await C.user_client.edit_message(
+                        int(key), pending.get("verify_msg_id"),
+                        text=f"⏰ 验证已过期（{mins} 分钟内未验证），如需联系请重新发送消息。",
+                        buttons=None,
+                    )
+                except Exception:
+                    pass
+                C.log(f"陌生人验证过期丢弃 user={key} 丢掉 {len(pending.get('msgs', []))} 条")
+        except Exception as e:
+            C.log(f"验证过期清理异常(忽略): {e!r}")
+
+
 async def on_user_incoming(event):
     """私聊进来的消息:拉黑丢弃 / 重放跳过 / 广告进隔离 / 其余进话题。"""
     if not event.is_private:
@@ -1933,14 +2095,26 @@ async def on_user_incoming(event):
         mark_archive_dirty(sender.id)  # 新消息会把归档顶回主列表,标记待重新归档
     key = str(sender.id)
     is_new = key not in C.topics
-    # 广告打分只针对陌生人(联系人不打分);已被隔离的发信人直接进隔离复查。
-    score, reasons = (0, [])
-    if not is_contact:
-        score, reasons = ad_score(event.message, is_new)
-    if key in C.quarantined or (not is_contact and score >= _ad_threshold()):
-        if await quarantine_message(sender, event.message, score, reasons):
+    # 陌生人处理两个分支(2026-12-08,relay.json 里 stranger_mode 选):
+    # verify:跳过广告打分和隔离,新陌生人先人机验证;report(默认):广告打分 -> 隔离复查。
+    mode = str(getattr(C, "stranger_mode", "report") or "report").lower()
+    if mode == "verify":
+        if key in C.pending_verify:
+            C.pending_verify[key]["msgs"].append(event.message)
             return
-        # 隔离失败(比如话题创建失败)时按正常流程转发,不丢消息。
+        if _verify_needed(sender, key):
+            if await start_verification(sender, event.message):
+                return
+            # 验证消息发不出去,按正常流程转发,不丢消息。
+    else:
+        # 广告打分只针对陌生人(联系人不打分);已被隔离的发信人直接进隔离复查。
+        score, reasons = (0, [])
+        if not is_contact:
+            score, reasons = ad_score(event.message, is_new)
+        if key in C.quarantined or (not is_contact and score >= _ad_threshold()):
+            if await quarantine_message(sender, event.message, score, reasons):
+                return
+            # 隔离失败(比如话题创建失败)时按正常流程转发,不丢消息。
     try:
         is_new_topic = key not in C.topics
         topic_id = await ensure_topic(sender)
@@ -2232,6 +2406,19 @@ async def on_bot_incoming(event):
 async def on_user_outgoing(event):
     """号端发出的消息(只处理群里):回复 siy /.id siy 触发。
     这两个触发只在群里生效;中继群话题里的正常回复由机器人侧处理。"""
+    # 私聊外发:本号主动私聊某人,记下来免验证(用户要求)。
+    # 排除两类:①验证进行中的人(验证消息本身是外发);②已有话题/已验证的人(本来就免验证)。
+    if event.is_private:
+        try:
+            peer = event.chat_id
+            if peer is not None:
+                key = str(peer)
+                if key not in C.topics and key not in C.verified and key not in C.pending_verify:
+                    C.initiated[key] = {"at": time.time()}
+                    C.save_json(C.STATE_PATH, C.state)
+        except Exception as e:
+            C.log(f"记录主动私聊失败: {e!r}")
+        return
     if not event.is_group:
         return
     if is_replay(event.message):

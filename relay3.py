@@ -125,6 +125,10 @@ AD_THRESHOLD = int(cfg.get("ad_threshold", 3) or 3)
 DM_ENABLED = bool(cfg.get("dm_enabled", True))
 SIY_ENABLED = bool(cfg.get("siy_enabled", True))
 MARK_READ_ON_FORWARD = cfg.get("mark_read_on_forward", False) is True
+STRANGER_MODE = str(cfg.get("stranger_mode", "report") or "report").lower()
+if STRANGER_MODE not in ("verify", "report"):
+    STRANGER_MODE = "report"
+VERIFY_TIMEOUT = int(cfg.get("verify_timeout", 600) or 600)
 
 state = load_json(STATE_PATH, {"topics": {}, "blocked": {}, "spam_seen": []})
 topics = state.setdefault("topics", {})    # str(user_id) -> topic_id
@@ -139,6 +143,8 @@ titles = state.setdefault("titles", {})  # str(user_id) -> 话题当前标题,�
 # 合并版新增(2026-12-01):隔离复查名单 + 本服务发进话题的消息 ID(防回环)。
 quarantined = state.setdefault("quarantined", {})  # str(user_id) -> {"name","at","count","reasons","sample"}
 relayed = state.setdefault("relayed", {})  # str(topic_id) -> [message_id, ...] 本服务发进话题的消息
+verified = state.setdefault("verified", {})  # str(user_id) -> {"at": ts} 通过人机验证的陌生人,免验证
+initiated = state.setdefault("initiated", {})  # str(user_id) -> {"at": ts} 本号主动私聊过的人,免验证
 
 user_client = TelegramClient(USER_SESSION, int(API_ID), str(API_HASH))
 bot_client = TelegramClient(BOT_SESSION, int(API_ID), str(API_HASH))
@@ -197,6 +203,10 @@ ctx = types.SimpleNamespace(
     dm_enabled=DM_ENABLED,
     siy_enabled=SIY_ENABLED,
     mark_read_on_forward=MARK_READ_ON_FORWARD,
+    stranger_mode=STRANGER_MODE,
+    verify_timeout=VERIFY_TIMEOUT,
+    verified=verified,
+    initiated=initiated,
     quarantine_title=QUARANTINE_TITLE,
     ad_threshold=AD_THRESHOLD,
     start_ts=time.time(),
