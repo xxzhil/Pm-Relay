@@ -717,19 +717,27 @@ async def maybe_archive(user, verbose=True):
 async def _dialog_folder_map():
     """一次拉全部对话,建 user_id -> folder_id 映射(folder_id=1 已归档,
     None/0 在主列表)。供巡检先查文件夹状态,只对真正在主列表的私聊调
-    归档接口。拉取失败返回 None,巡检退回逐个确认(旧行为)。"""
-    folders = {}
-    try:
-        async for d in C.user_client.iter_dialogs():
-            ent = getattr(d, "entity", None)
-            if ent is None or not isinstance(ent, User):
-                continue
-            raw = getattr(d, "dialog", None)
-            folders[ent.id] = getattr(raw, "folder_id", None) if raw is not None else None
-    except Exception as e:
-        C.log(f"拉对话列表失败,巡检退回逐个确认: {e!r}")
-        return None
-    return folders
+    归档接口。拉取失败返回 None,巡检退回逐个确认(旧行为)。
+    2026-12-09:Telegram 偶发 "internal issues" 会导致 GetDialogs 只返回
+    部分对话(巡检计数从 89 掉到 17),拉取失败时最多重试 3 次,每次间隔 5 秒。"""
+    last_err = None
+    for attempt in range(3):
+        folders = {}
+        try:
+            async for d in C.user_client.iter_dialogs():
+                ent = getattr(d, "entity", None)
+                if ent is None or not isinstance(ent, User):
+                    continue
+                raw = getattr(d, "dialog", None)
+                folders[ent.id] = getattr(raw, "folder_id", None) if raw is not None else None
+            return folders
+        except Exception as e:
+            last_err = e
+            C.log(f"拉对话列表失败(第 {attempt + 1}/3 次): {e!r}")
+            if attempt < 2:
+                await asyncio.sleep(5)
+    C.log(f"拉对话列表失败,巡检退回逐个确认: {last_err!r}")
+    return None
 
 
 async def sweep_archives():
