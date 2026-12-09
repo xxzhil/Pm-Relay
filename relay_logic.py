@@ -2229,6 +2229,13 @@ async def on_user_incoming(event):
     is_contact = is_contact_user(sender)
     if not is_contact:
         mark_archive_dirty(sender.id)  # 新消息会把归档顶回主列表,标记待重新归档
+        # 对方指令不转发(2026-12-09):陌生人把本号当机器人,发 /start 之类
+        # 首字符是 / 的消息直接丢弃,不转发进话题;验证关键词(不以 / 开头)
+        # 和贴纸不受影响。
+        _txt = (getattr(event.message, "text", "") or "").strip()
+        if _txt.startswith("/"):
+            C.log(f"对方指令不转发 user={sender.id} text={_txt[:30]}")
+            return
     key = str(sender.id)
     is_new = key not in C.topics
     # 陌生人处理两个分支(2026-12-08,relay.json 里 stranger_mode 选):
