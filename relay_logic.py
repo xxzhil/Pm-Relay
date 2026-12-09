@@ -519,6 +519,22 @@ async def _block_cleanup(user_id):
     return tid, del_err
 
 
+def _topic_del_note(tid, del_err):
+    """删话题结果的确认文案(2026-12-09,同步 waylon v2026.12.09):
+    没话题时不声称已删除;删成功说已删除;删失败如实说原因,
+    是权限问题时提示给机器人开「管理话题」权限。"""
+    if tid is None:
+        return ""
+    if del_err is None:
+        return "话题已删除"
+    hint = ""
+    low = del_err.lower()
+    if "manage topics" in low or "not enough rights" in low:
+        bot_name = getattr(C, "BOT_USERNAME", None) or "sixian_relay_bot"
+        hint = f"\n请在群设置里给 @{bot_name} 开启「管理话题」权限,可手动删除话题。"
+    return f"话题未能自动删除(删话题失败:{del_err}){hint}"
+
+
 async def _do_block(user_id, report=False):
     """拉黑(或举报+拉黑)并同步删话题,确认发到 General(话题已删)。
     举报时还会发到共享黑名单频道(合并版特有,上游没有这一步)。"""
@@ -540,17 +556,11 @@ async def _do_block(user_id, report=False):
     await block_user(user_id)
     _tid, del_err = await _block_cleanup(user_id)
     verb = "已举报并拉黑" if report else "已拉黑"
-    # 删话题失败时不再谎称"话题已删除"(2026-12-03 教训:bot 缺"管理话题"权限,
-    # 确认写已删除但话题还在);如实说明原因并给修复提示。
-    if del_err is None:
-        topic_line = "话题已删除"
-    else:
-        hint = ""
-        low = del_err.lower()
-        if "manage topics" in low or "not enough rights" in low:
-            bot_name = getattr(C, "BOT_USERNAME", None) or "sixian_relay_bot"
-            hint = f"\n请在群设置里给 @{bot_name} 开启「管理话题」权限,之后再拉黑会自动删话题。"
-        topic_line = f"话题未能自动删除(删话题失败:{del_err}){hint}"
+    # 删话题结果如实报(2026-12-09,同步 waylon v2026.12.09):没话题不声称已删除,
+    # 删失败说原因并提示开「管理话题」权限(2026-12-03 教训:bot 缺权限时确认
+    # 写已删除但话题还在)。
+    topic_note = _topic_del_note(_tid, del_err)
+    topic_part = f",{topic_note}" if topic_note else ""
     extra = ""
     if report:
         shared = await post_shared_report(user_id, name, username)
@@ -562,7 +572,7 @@ async def _do_block(user_id, report=False):
             extra = "\n共享频道发送失败,这次只拦了自己这边;请稍后重发一次 /report"
     await C.bot_client.send_message(
         C.GROUP_ID,
-        f"🚫 {verb} {name}(ID {user_id}),{topic_line}\n"
+        f"🚫 {verb} {name}(ID {user_id}){topic_part}\n"
         "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
         f"解除:在任意话题发 /unblock {user_id}{extra}",
     )
@@ -1892,13 +1902,11 @@ async def execute_command(cmd, arg, user_id, topic_id):
         if tid is None and not was_verified:
             await note("ℹ️ 这个人本来就没验证过，也没有话题")
         else:
-            if del_err is None:
-                topic_line = "话题已删除"
-            else:
-                topic_line = f"话题未能自动删除(删话题失败:{del_err})"
+            topic_note = _topic_del_note(tid, del_err)
+            topic_part = f"，{topic_note}" if topic_note else ""
             await C.bot_client.send_message(
                 C.GROUP_ID,
-                f"✅ 已取消验证 (ID {user_id})，{topic_line}\n"
+                f"✅ 已取消验证 (ID {user_id}){topic_part}\n"
                 "对方下次私聊会重新触发验证。",
             )
         C.log(f"手动取消验证 user={user_id} was_verified={was_verified} topic={tid} del_err={del_err}")
@@ -1919,13 +1927,11 @@ async def execute_command(cmd, arg, user_id, topic_id):
         C.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
         tid, del_err = await _block_cleanup(user_id)
-        if del_err is None:
-            topic_line = "话题已删除"
-        else:
-            topic_line = f"话题未能自动删除(删话题失败:{del_err})"
+        topic_note = _topic_del_note(tid, del_err)
+        topic_part = f"，{topic_note}" if topic_note else ""
         await C.bot_client.send_message(
             C.GROUP_ID,
-            f"🚫 已本地屏蔽 {name}(ID {user_id})，{topic_line}\n"
+            f"🚫 已本地屏蔽 {name}(ID {user_id}){topic_part}\n"
             "对方仍能发私聊，但中继会直接丢弃，不再转发。\n"
             "取消:在任意话题发 /lunblock\n"
             "（与 /block 的区别：/block 还会调 Telegram 官方拉黑，对方发不出消息）",
