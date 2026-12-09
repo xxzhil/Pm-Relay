@@ -2532,6 +2532,8 @@ async def on_bot_incoming(event):
         return  # 服务命令不转发给对方
     if user_id is None:
         return  # Muse 空间等其他话题,不碰
+    if text.startswith("/"):
+        return  # 本号在话题里发的 / 指令不转发给对方(未知指令也不转,防误发)
     try:
         await send_outbound(msg, user_id, int(topic_id))
         mark_archive_dirty(user_id)  # 本号回复会把私聊带回主列表,标记待重新归档
