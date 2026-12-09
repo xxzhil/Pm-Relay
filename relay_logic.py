@@ -66,6 +66,9 @@ BOT_COMMANDS = [
     ("unblock", "解除拉黑:/unblock [ID]"),
     ("blocklist", "查看拉黑名单"),
     ("report", "举报并拉黑当前话题的对方"),
+    ("unverify", "取消验证:当前话题的对方下次私聊需重新验证"),
+    ("lblock", "本地屏蔽:只拦中继转发,不调官方拉黑"),
+    ("lunblock", "取消本地屏蔽"),
     ("release", "放行被隔离的人:/release <ID>(隔离话题里用)"),
     ("reload", "热重载逻辑层"),
     ("topics", "列出所有话题和直达链接"),
@@ -856,6 +859,32 @@ async def _create_forum_topic(title):
     raise RuntimeError("创建话题失败:未在返回中找到话题消息")
 
 
+async def _rebuild_topic_for_thread(topic_id):
+    """按话题 ID 反查用户,作废已删话题映射并重建,返回新话题 ID(失败返回 None)。
+    供转发进话题报 thread not found 时调用:只验一次的 verified_topics
+    缓存会让已删话题一直复用,消息反复丢进已删话题。"""
+    key = None
+    for k, tid in list(C.topics.items()):
+        if tid == topic_id:
+            key = k
+            break
+    if key is None:
+        return None
+    C.topics.pop(key, None)
+    C.verified_topics.discard(key)
+    C.save_json(C.STATE_PATH, C.state)
+    C.log(f"话题已被删除,重建 user={key} old_topic={topic_id}")
+    try:
+        user = await C.user_client.get_entity(int(key))
+    except Exception:
+        return None
+    try:
+        return await ensure_topic(user)
+    except Exception as e:
+        C.log(f"重建话题失败 user={key}: {e!r}")
+        return None
+
+
 async def ensure_topic(user):
     """给私聊用户开/取话题。标题带 ' | <id>' 后缀,供启动对账反推。
     话题名:显示名(默认) / 用户名 / '新消息'。"""
@@ -1001,10 +1030,29 @@ async def quarantine_message(sender, message, score, reasons):
 # ---------- 陌生人私聊 -> 话题(机器人发) ----------
 
 async def post_inbound(sender, msg, topic_id):
+    try:
+        return await _post_inbound_once(sender, msg, topic_id)
+    except Exception as e:
+        err = repr(e).lower().replace("_", " ")
+        # 话题已被删(thread not found):作废映射、重建话题并重试一次,别丢消息。
+        # Telethon 的报错是 MESSAGE_THREAD_NOT_FOUND,下划线要先转空格再匹配。
+        if "thread not found" in err:
+            try:
+                new_tid = await _rebuild_topic_for_thread(topic_id)
+                if new_tid:
+                    sent = await _post_inbound_once(sender, msg, new_tid, reply_to_override=new_tid)
+                    C.log(f"话题重建后重试成功 topic={new_tid}")
+                    return sent
+            except Exception as e2:
+                C.log(f"话题重建重试失败 topic={topic_id}: {e2!r}")
+        raise
+
+
+async def _post_inbound_once(sender, msg, topic_id, reply_to_override=None):
     rt = getattr(msg, "reply_to", None)
     quote_dm = getattr(rt, "reply_to_msg_id", None) if rt else None
     anchor = resolve_anchor(quote_dm)
-    reply_to = anchor or topic_id
+    reply_to = reply_to_override if reply_to_override is not None else (anchor or topic_id)
     media = getattr(msg, "media", None)
     if isinstance(media, MessageMediaWebPage):
         media = None
@@ -1777,6 +1825,7 @@ async def shared_blocklist_loop():
 # ---------- 话题命令 ----------
 async def execute_command(cmd, arg, user_id, topic_id):
     """在话题里执行的服务命令:/report(/block 是其隐藏别名) /unblock [/unblock <ID>] /blocklist
+    /unverify /lblock [/本地屏蔽] /lunblock [/取消屏蔽]
     (命令本身不会发给对方)。/blocklist 和 /unblock <ID> 在任意话题都能用。"""
 
     async def note(text):
@@ -1790,8 +1839,9 @@ async def execute_command(cmd, arg, user_id, topic_id):
             lines = ["🚫 拉黑名单:"]
             for uid, info in C.blocked.items():
                 shared = " (共享)" if info.get("shared") else ""
-                lines.append(f"• {info.get('name', '?')}(ID {uid}) {info.get('at', '')}{shared}")
-            lines.append("解除:在对方的话题里发 /unblock,或在任意话题发 /unblock <ID>")
+                local = " (本地)" if info.get("local") else ""
+                lines.append(f"• {info.get('name', '?')}(ID {uid}) {info.get('at', '')}{shared}{local}")
+            lines.append("解除:全拉黑用 /unblock,本地屏蔽用 /lunblock(都在对方话题里发)")
             await note("\n".join(lines))
         return
     if cmd == "/unblock" and arg and str(arg).isdigit():
@@ -1800,10 +1850,7 @@ async def execute_command(cmd, arg, user_id, topic_id):
             info = C.blocked.pop(arg)
             C.save_json(C.STATE_PATH, C.state)
             await unblock_user(int(arg))
-            await note(
-                f"✅ 已解除拉黑 {info.get('name', '')}(ID {arg}),"
-                "对方已移出 Telegram 黑名单,私聊会重新转发进来"
-            )
+            await note(f"✅ 已解除拉黑 {info.get('name', '')}(ID {arg}),对方已移出 Telegram 黑名单,私聊会重新转发进来")
             C.log(f"解除拉黑 user={arg}")
         else:
             await note(f"ℹ️ ID {arg} 不在拉黑名单里")
@@ -1821,13 +1868,74 @@ async def execute_command(cmd, arg, user_id, topic_id):
             info = C.blocked.pop(key)
             C.save_json(C.STATE_PATH, C.state)
             await unblock_user(user_id)
-            await note(
-                f"✅ 已解除拉黑 {info.get('name', '')}(ID {user_id}),"
-                "对方已移出 Telegram 黑名单,私聊会重新转发进来"
-            )
+            await note(f"✅ 已解除拉黑 {info.get('name', '')}(ID {user_id}),对方已移出 Telegram 黑名单,私聊会重新转发进来")
             C.log(f"解除拉黑 user={user_id}")
         else:
             await note("ℹ️ 这个人不在拉黑名单里")
+
+    elif cmd == "/unverify":
+        # 手动取消验证(2026-12-09):从 verified/initiated 移除,删话题映射并真删话题。
+        # 三个都要清,否则任一命中都会跳过验证。下次对方私聊会重新触发验证。
+        was_verified = key in C.verified
+        C.verified.pop(key, None)
+        C.initiated.pop(key, None)
+        tid, del_err = await _block_cleanup(user_id)
+        C.save_json(C.STATE_PATH, C.state)
+        if tid is None and not was_verified:
+            await note("ℹ️ 这个人本来就没验证过，也没有话题")
+        else:
+            if del_err is None:
+                topic_line = "话题已删除"
+            else:
+                topic_line = f"话题未能自动删除(删话题失败:{del_err})"
+            await C.bot_client.send_message(
+                C.GROUP_ID,
+                f"✅ 已取消验证 (ID {user_id})，{topic_line}\n"
+                "对方下次私聊会重新触发验证。",
+            )
+        C.log(f"手动取消验证 user={user_id} was_verified={was_verified} topic={tid} del_err={del_err}")
+    elif cmd in ("/lblock", "/本地屏蔽"):
+        # 本地屏蔽(2026-12-09):只加本地 blocked 名单+删话题,不调 Telegram 官方拉黑,
+        # 不发共享黑名单频道。对方仍能发私聊,但中继直接丢弃,不再转发进话题。
+        # 与 /block 的区别:/block 还会调 Telegram 官方拉黑(对方发不出消息)并可发共享频道。
+        name = key
+        try:
+            entity = await C.user_client.get_entity(user_id)
+            if entity is not None:
+                name = display_name(entity)
+        except Exception:
+            pass
+        if name == key:
+            name = (C.blocked.get(key) or {}).get("name") or key
+        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M"), "local": True}
+        C.quarantined.pop(key, None)
+        C.save_json(C.STATE_PATH, C.state)
+        tid, del_err = await _block_cleanup(user_id)
+        if del_err is None:
+            topic_line = "话题已删除"
+        else:
+            topic_line = f"话题未能自动删除(删话题失败:{del_err})"
+        await C.bot_client.send_message(
+            C.GROUP_ID,
+            f"🚫 已本地屏蔽 {name}(ID {user_id})，{topic_line}\n"
+            "对方仍能发私聊，但中继会直接丢弃，不再转发。\n"
+            "取消:在任意话题发 /lunblock\n"
+            "（与 /block 的区别：/block 还会调 Telegram 官方拉黑，对方发不出消息）",
+        )
+        C.log(f"本地屏蔽 user={user_id} topic={tid}")
+    elif cmd in ("/lunblock", "/取消屏蔽"):
+        # 取消本地屏蔽:只从本地 blocked 名单移除,不调 Telegram 官方解除拉黑。
+        # 若对方是 /block 全拉黑的,须用 /unblock 才能连 Telegram 官方一起解除。
+        info = C.blocked.get(key)
+        if info is None:
+            await note("ℹ️ 这个人不在屏蔽名单里")
+        elif not info.get("local"):
+            await note("ℹ️ 这个人是 /block 全拉黑的（Telegram 官方也拉黑了），请用 /unblock 解除")
+        else:
+            C.blocked.pop(key)
+            C.save_json(C.STATE_PATH, C.state)
+            await note(f"✅ 已取消本地屏蔽 {info.get('name', '')}(ID {user_id}),对方的私聊会重新转发进来")
+            C.log(f"取消本地屏蔽 user={user_id}")
 
 
 async def quarantine_command(topic_id, target_id, cmd):
@@ -1944,6 +2052,12 @@ def _verify_timeout_mins():
         return 10
 
 
+def _verify_keyword():
+    """验证关键词:relay.json 的 verify_keyword(任意文字/字母/数字,可空)。
+    空时只认贴纸,不认文字。relay3.py 在启动时从配置读进 ctx。"""
+    return str(getattr(C, "verify_keyword", "") or "").strip()
+
+
 async def start_verification(sender, msg):
     """开始验证:暂存消息,发验证提示(只发一次),归档私聊不让主人看到原消息。
     返回 True 表示已接管(调用方直接 return);False 表示验证消息发不出去,调用方按正常流程转发,不丢消息。"""
@@ -1953,16 +2067,21 @@ async def start_verification(sender, msg):
         pending = {"msgs": [], "at": time.time(), "verify_msg_id": None}
         C.pending_verify[key] = pending
         mins = _verify_timeout_mins()
+        kw = _verify_keyword()
+        if kw:
+            verify_line = f"请发任意一张表情包，或回复 {kw} 完成验证。"
+        else:
+            verify_line = "请发任意一张表情包完成验证。"
         text = (
-            "你好，我是六弦的私聊助手。\n"
-            "陌生人私聊需要先验证你是真人，点一下下面的按钮就能继续。\n"
+            "你好，我是私聊助手。\n"
+            "陌生人私聊需要先验证你是真人。\n"
+            f"{verify_line}\n"
             f"{mins} 分钟内不验证，这条消息会被直接丢掉。"
         )
         try:
             sent = await C.user_client.send_message(
                 sender.id,
                 text,
-                buttons=[[Button.inline("✅ 我是真人，点击验证", f"v:{sender.id}".encode())]],
             )
             pending["verify_msg_id"] = sent.id
         except Exception as e:
@@ -1978,34 +2097,19 @@ async def start_verification(sender, msg):
     return True
 
 
-async def on_user_callback(event):
-    """号端收到的按钮回调:只处理陌生人人机验证按钮(v:<user_id>)。
-    按钮是号端发给陌生人的,点按钮的是陌生人本人,不是主人。"""
-    try:
-        data = (event.data or b"").decode()
-    except Exception:
-        return
-    if not data.startswith("v:"):
-        return
-    parts = data.split(":")
-    if len(parts) != 2 or not parts[1].isdigit():
-        return
-    uid = int(parts[1])
-    if event.sender_id != uid:
-        try:
-            await event.answer("这不是你的验证")
-        except Exception:
-            pass
-        return
+async def _handle_verify_callback(event, uid):
+    """验证通过(按钮/贴纸/关键词 共用):标记已验证,建话题,把暂存的消息按顺序转发进去。
+    event 为 None 时是文字/贴纸验证,不回 callback answer。"""
     key = str(uid)
     pending = C.pending_verify.get(key)
     # 标记已验证(即使 pending 已过期/丢失,点了按钮也算人,下次消息直接过)。
     C.verified[key] = {"at": time.time()}
     C.save_json(C.STATE_PATH, C.state)
-    try:
-        await event.answer("✅ 验证通过")
-    except Exception:
-        pass
+    if event is not None:
+        try:
+            await event.answer("✅ 验证通过")
+        except Exception:
+            pass
     if pending is None:
         return
     # 去掉按钮,改成通过提示。
@@ -2037,6 +2141,30 @@ async def on_user_callback(event):
         C.log(f"陌生人验证通过 user={uid} topic={topic_id} 转发 {len(pending.get('msgs', []))} 条")
     except Exception as e:
         C.log(f"验证通过后建话题失败 user={uid}: {e!r}")
+
+
+async def on_user_callback(event):
+    """号端收到的按钮回调:只处理陌生人人机验证按钮(v:<user_id>)。
+    按钮是号端发给陌生人的,点按钮的是陌生人本人,不是主人。
+    注意:号端发的内联按钮在官版 Telegram 也不渲染(2026-12-09),按钮基本点不了,
+    验证主要靠发贴纸或回关键词(见 on_user_incoming 的 pending_verify 分支)。"""
+    try:
+        data = (event.data or b"").decode()
+    except Exception:
+        return
+    if not data.startswith("v:"):
+        return
+    parts = data.split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        return
+    uid = int(parts[1])
+    if event.sender_id != uid:
+        try:
+            await event.answer("这不是你的验证")
+        except Exception:
+            pass
+        return
+    await _handle_verify_callback(event, uid)
 
 
 async def _verify_sweeper():
@@ -2100,6 +2228,13 @@ async def on_user_incoming(event):
     mode = str(getattr(C, "stranger_mode", "report") or "report").lower()
     if mode == "verify":
         if key in C.pending_verify:
+            # 表情包/文字验证:发任意一张贴纸,或回复 verify_keyword(配置),都能通过
+            txt = (getattr(event.message, "text", "") or "").strip()
+            kw = _verify_keyword()
+            kw_ok = bool(kw) and txt.lower() == kw.lower()
+            if kw_ok or getattr(event.message, "sticker", None) is not None:
+                await _handle_verify_callback(None, sender.id)
+                return
             C.pending_verify[key]["msgs"].append(event.message)
             return
         if _verify_needed(sender, key):
@@ -2376,7 +2511,7 @@ async def on_bot_incoming(event):
     media = getattr(msg, "media", None)
     if isinstance(media, MessageMediaWebPage):
         media = None
-    if not media and cmd in ("/block", "/unblock", "/blocklist", "/report"):
+    if not media and cmd in ("/block", "/unblock", "/blocklist", "/report", "/unverify", "/lblock", "/lunblock", "/本地屏蔽", "/取消屏蔽"):
         _del_cmd(msg)
         await execute_command(cmd, arg, user_id, int(topic_id))
         return  # 服务命令不转发给对方

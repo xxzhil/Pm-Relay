@@ -16,5 +16,6 @@
   "mark_read_on_forward": false,
   "id_siy_enabled": false,
   "stranger_mode": "report",
-  "verify_timeout": 600
+  "verify_timeout": 600,
+  "verify_keyword": "qaz"
 }

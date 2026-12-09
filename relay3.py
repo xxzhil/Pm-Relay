@@ -129,6 +129,7 @@ STRANGER_MODE = str(cfg.get("stranger_mode", "report") or "report").lower()
 if STRANGER_MODE not in ("verify", "report"):
     STRANGER_MODE = "report"
 VERIFY_TIMEOUT = int(cfg.get("verify_timeout", 600) or 600)
+VERIFY_KEYWORD = str(cfg.get("verify_keyword") or "").strip()
 
 state = load_json(STATE_PATH, {"topics": {}, "blocked": {}, "spam_seen": []})
 topics = state.setdefault("topics", {})    # str(user_id) -> topic_id
@@ -205,6 +206,7 @@ ctx = types.SimpleNamespace(
     mark_read_on_forward=MARK_READ_ON_FORWARD,
     stranger_mode=STRANGER_MODE,
     verify_timeout=VERIFY_TIMEOUT,
+    verify_keyword=VERIFY_KEYWORD,
     verified=verified,
     initiated=initiated,
     quarantine_title=QUARANTINE_TITLE,
