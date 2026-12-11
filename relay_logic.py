@@ -1915,6 +1915,7 @@ async def execute_command(cmd, arg, user_id, topic_id):
         # 不发共享黑名单频道。对方仍能发私聊,但中继直接丢弃,不再转发进话题。
         # 与 /block 的区别:/block 还会调 Telegram 官方拉黑(对方发不出消息)并可发共享频道。
         name = key
+        entity = None
         try:
             entity = await C.user_client.get_entity(user_id)
             if entity is not None:
@@ -1927,6 +1928,9 @@ async def execute_command(cmd, arg, user_id, topic_id):
         C.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
         tid, del_err = await _block_cleanup(user_id)
+        # 屏蔽时顺手归档一次(2026-12-11):不然私聊还留在主列表
+        if entity is not None:
+            await maybe_archive(entity, verbose=False)
         topic_note = _topic_del_note(tid, del_err)
         topic_part = f"，{topic_note}" if topic_note else ""
         await C.bot_client.send_message(
@@ -2228,6 +2232,8 @@ async def on_user_incoming(event):
         return
     if str(sender.id) in C.blocked:
         C.log(f"已拉黑,丢弃私聊 user={sender.id}")
+        mark_archive_dirty(sender.id)  # 新消息会把归档顶回主列表,标记待重新归档
+        await maybe_archive(sender, verbose=False)  # 拉黑的人发消息也顶回主列表,顺手重新归档
         return
     if is_replay(event.message):
         C.log(f"跳过重放的旧私聊 user={sender.id} msg={event.message.id}")
