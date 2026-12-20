@@ -1079,6 +1079,11 @@ async def _post_inbound_once(sender, msg, topic_id, reply_to_override=None):
     if media is None or is_todo:
         text = message_text(msg) if is_todo else (msg.text or "")
         entities = None if is_todo else (msg.entities or None)
+        if "@" in text and "." in text.split("@")[-1]:
+            # 带邮箱的消息可能被客户端过滤(如 Reza)藏掉;@ 后插零宽字符并去掉实体,
+            # 话题里可见可复制(2026-12-21 实测)。
+            text = text.replace("@", "@\u200b")
+            entities = None
         try:
             sent = await C.bot_client.send_message(
                 C.GROUP_ID, text, reply_to=reply_to, formatting_entities=entities
