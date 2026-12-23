@@ -535,7 +535,7 @@ def _topic_del_note(tid, del_err):
     return f"话题未能自动删除(删话题失败:{del_err}){hint}"
 
 
-async def _do_block(user_id, report=False):
+async def _do_block(user_id, report=False, report_reasons=None, report_sample=None):
     """拉黑(或举报+拉黑)并同步删话题,确认发到 General(话题已删)。
     举报时还会发到共享黑名单频道(合并版特有,上游没有这一步)。"""
     key = str(user_id)
@@ -563,7 +563,8 @@ async def _do_block(user_id, report=False):
     topic_part = f",{topic_note}" if topic_note else ""
     extra = ""
     if report:
-        shared = await post_shared_report(user_id, name, username)
+        shared = await post_shared_report(user_id, name, username,
+                                          reasons=report_reasons, sample=report_sample)
         if shared:
             extra = "\n已发到共享黑名单频道,别的部署也会自动拉黑这个号"
         elif not C.shared_channel:
@@ -2052,7 +2053,8 @@ async def quarantine_command(topic_id, target_id, cmd):
 # 新陌生人第一次私聊,先不建话题、不转发,号端发一条带按钮的验证消息。
 # 点按钮通过后才建话题、把暂存的消息转发进话题,之后该人免验证。
 # 已有话题 / 联系人 / 已验证 / 本号主动私聊过的人不验证。
-# verify_timeout(默认 600 秒)内不点按钮,暂存的消息直接丢掉,不转发给主人。
+# verify_timeout(默认 600 秒)内不验证:有共同群只丢消息;无共同群直接私聊的
+# 立即拉黑+举报(2026-12-23)。验证消息发送失败会重试,无共同群时扣住不转发。
 # 待验证存在 C.pending_verify(内存,重启/热重载不丢,因为挂在 ctx 上)。
 
 def _verify_needed(sender, key):
@@ -2081,37 +2083,70 @@ def _verify_keyword():
     return str(getattr(C, "verify_keyword", "") or "").strip()
 
 
-async def start_verification(sender, msg):
+async def _common_chats_count(sender):
+    """查与对方的共同群数量。查不到返回 None(不按无共同群处理,避免误拉黑)。"""
+    try:
+        full = await C.user_client(GetFullUserRequest(sender))
+        return int(getattr(full.full_user, "common_chats_count", 0) or 0)
+    except Exception as e:
+        C.log(f"查共同群失败 user={sender.id}: {e!r}")
+        return None
+
+
+def _verify_text(no_common):
+    mins = _verify_timeout_mins()
+    kw = _verify_keyword()
+    if kw:
+        verify_line = f"请发任意一张表情包，或回复 {kw} 完成验证。"
+    else:
+        verify_line = "请发任意一张表情包完成验证。"
+    if no_common:
+        consequence = f"{mins} 分钟内不验证，将被拉黑并举报。"
+    else:
+        consequence = f"{mins} 分钟内不验证，这条消息会被直接丢掉。"
+    return (
+        "你好，我是私聊助手。\n"
+        "陌生人私聊需要先验证你是真人。\n"
+        f"{verify_line}\n"
+        f"{consequence}"
+    )
+
+
+async def _send_verify_prompt(sender_id, pending):
+    """确保验证消息真的发到对方:最多重试 3 次。成功记 verify_msg_id 返回 True。"""
+    for attempt in range(3):
+        try:
+            sent = await C.user_client.send_message(
+                sender_id, _verify_text(bool(pending.get("no_common"))))
+            pending["verify_msg_id"] = sent.id
+            return True
+        except Exception as e:
+            C.log(f"验证消息发送失败 user={sender_id} 第{attempt + 1}次: {e!r}")
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+    return False
+
+
+async def start_verification(sender, msg, no_common=False):
     """开始验证:暂存消息,发验证提示(只发一次),归档私聊不让主人看到原消息。
     返回 True 表示已接管(调用方直接 return);False 表示验证消息发不出去,调用方按正常流程转发,不丢消息。"""
     key = str(sender.id)
     pending = C.pending_verify.get(key)
     if pending is None:
-        pending = {"msgs": [], "at": time.time(), "verify_msg_id": None}
+        pending = {"msgs": [], "at": time.time(), "verify_msg_id": None,
+                   "no_common": bool(no_common)}
         C.pending_verify[key] = pending
-        mins = _verify_timeout_mins()
-        kw = _verify_keyword()
-        if kw:
-            verify_line = f"请发任意一张表情包，或回复 {kw} 完成验证。"
-        else:
-            verify_line = "请发任意一张表情包完成验证。"
-        text = (
-            "你好，我是私聊助手。\n"
-            "陌生人私聊需要先验证你是真人。\n"
-            f"{verify_line}\n"
-            f"{mins} 分钟内不验证，这条消息会被直接丢掉。"
-        )
-        try:
-            sent = await C.user_client.send_message(
-                sender.id,
-                text,
-            )
-            pending["verify_msg_id"] = sent.id
-        except Exception as e:
-            C.log(f"验证消息发送失败 user={sender.id}: {e!r}")
-            del C.pending_verify[key]
-            return False
-        C.log(f"陌生人验证开始 user={sender.id}")
+        if not await _send_verify_prompt(sender.id, pending):
+            if not no_common:
+                del C.pending_verify[key]
+                return False
+            # 无共同群:验证消息没发出去也不能放行转发,先扣住消息,
+            # 后续每条消息和每分钟清理都会重试发送,超时仍拉黑举报。
+            C.log(f"无共同群陌生人验证消息未送达,暂扣消息待重试 user={sender.id}")
+        C.log(f"陌生人验证开始 user={sender.id} no_common={bool(no_common)}")
+    elif pending.get("verify_msg_id") is None:
+        # 每一轮/每条消息都确保验证信息已发给对方。
+        await _send_verify_prompt(sender.id, pending)
     pending["msgs"].append(msg)
     try:
         await maybe_archive(sender, verbose=False)
@@ -2197,6 +2232,10 @@ async def _verify_sweeper():
         try:
             timeout = int(getattr(C, "verify_timeout", 600) or 600)
             now = time.time()
+            # 验证消息还没送达的,每分钟重试一次,确保对方收到验证信息。
+            for k, v in list(C.pending_verify.items()):
+                if v.get("verify_msg_id") is None and now - float(v.get("at", 0)) <= timeout:
+                    await _send_verify_prompt(int(k), v)
             expired = [
                 k for k, v in list(C.pending_verify.items())
                 if now - float(v.get("at", 0)) > timeout
@@ -2206,6 +2245,34 @@ async def _verify_sweeper():
                 if pending is None:
                     continue
                 mins = _verify_timeout_mins()
+                if pending.get("no_common"):
+                    # 无共同群直接私聊且超时未验证:立即拉黑 + 举报。
+                    try:
+                        await C.user_client.edit_message(
+                            int(key), pending.get("verify_msg_id"),
+                            text=f"⏰ {mins} 分钟内未完成验证，已拉黑并举报。",
+                            buttons=None,
+                        )
+                    except Exception:
+                        pass
+                    sample = ""
+                    for m in pending.get("msgs", []):
+                        sample = (getattr(m, "text", "") or "").strip()
+                        if sample:
+                            break
+                    await _do_block(
+                        int(key), report=True,
+                        report_reasons=["无共同群直接私聊", f"{mins} 分钟内未通过人机验证"],
+                        report_sample=sample[:200] or None,
+                    )
+                    try:
+                        entity = await C.user_client.get_entity(int(key))
+                        mark_archive_dirty(int(key))
+                        await maybe_archive(entity, verbose=False)
+                    except Exception:
+                        pass
+                    C.log(f"无共同群未验证已拉黑举报 user={key} 丢掉 {len(pending.get('msgs', []))} 条")
+                    continue
                 try:
                     await C.user_client.edit_message(
                         int(key), pending.get("verify_msg_id"),
@@ -2268,9 +2335,12 @@ async def on_user_incoming(event):
                 await _handle_verify_callback(None, sender.id)
                 return
             C.pending_verify[key]["msgs"].append(event.message)
+            if C.pending_verify[key].get("verify_msg_id") is None:
+                await _send_verify_prompt(sender.id, C.pending_verify[key])
             return
         if _verify_needed(sender, key):
-            if await start_verification(sender, event.message):
+            common = await _common_chats_count(sender)
+            if await start_verification(sender, event.message, no_common=(common == 0)):
                 return
             # 验证消息发不出去,按正常流程转发,不丢消息。
     else:
