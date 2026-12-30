@@ -1078,13 +1078,12 @@ async def _post_inbound_once(sender, msg, topic_id, reply_to_override=None):
     is_todo = media is not None and getattr(media, "todo", None) is not None
     sent = None
     if media is None or is_todo:
-        text = message_text(msg) if is_todo else (msg.text or "")
+        text = message_text(msg) if is_todo else (msg.raw_text or "")
         entities = None if is_todo else (msg.entities or None)
         if "@" in text and "." in text.split("@")[-1]:
             # 带邮箱的消息可能被客户端过滤(如 Reza)藏掉;@ 后插零宽字符并去掉实体,
             # 话题里可见可复制(2026-12-21 实测)。
-            text = text.replace("@", "@\u200b")
-            entities = None
+            pass  # 邮箱原文发送,不插零宽字符(2026-12-30 修复复制空格 bug)
         try:
             sent = await C.bot_client.send_message(
                 C.GROUP_ID, text, reply_to=reply_to, formatting_entities=entities
@@ -1131,13 +1130,13 @@ async def _post_inbound_once(sender, msg, topic_id, reply_to_override=None):
                 sent = await C.bot_client.send_file(
                     C.GROUP_ID,
                     bot_msg.media,
-                    caption=bot_msg.text or None,
+                    caption=bot_msg.raw_text or None,
                     formatting_entities=bot_msg.entities or None,
                     reply_to=reply_to,
                 )
             except Exception:
                 sent = await C.bot_client.send_file(
-                    C.GROUP_ID, bot_msg.media, caption=bot_msg.text or None, reply_to=reply_to
+                    C.GROUP_ID, bot_msg.media, caption=bot_msg.raw_text or None, reply_to=reply_to
                 )
             try:
                 await C.user_client.delete_messages(handoff_peer, [bot_msg.id])
@@ -1166,7 +1165,7 @@ async def send_outbound(msg, user_id, topic_id):
         media = None
     sent_dm = None
     if media is None:
-        text = msg.text or ""
+        text = msg.raw_text or ""
         if not text:
             return
         try:
@@ -1212,13 +1211,13 @@ async def send_outbound(msg, user_id, topic_id):
                     sent_dm = await C.user_client.send_file(
                         user_id,
                         my_msg.media,
-                        caption=my_msg.text or None,
+                        caption=my_msg.raw_text or None,
                         formatting_entities=my_msg.entities or None,
                         reply_to=quote_dm,
                     )
                 except Exception:
                     sent_dm = await C.user_client.send_file(
-                        user_id, my_msg.media, caption=my_msg.text or None
+                        user_id, my_msg.media, caption=my_msg.raw_text or None
                     )
                 try:
                     await C.user_client.delete_messages(C.BOT_PEER, [my_msg.id])
